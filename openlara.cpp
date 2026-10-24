@@ -55,7 +55,7 @@
 
 using namespace u;
 
-HIRAV_THREADS(3, 65536);                   // the audio thread (kAudioStack), the drawing's two (kWorkerStack)
+HIRAV_THREADS(4, 65536);                   // the audio thread (kAudioStack), the drawing's two (kWorkerStack), the stall watch's
 HIRAV_STACK(1048576);
 // The game's level (geometry, the 8-bit texture tiles, the sounds), its
 // models and animations, the picture, the music's decoder.
@@ -341,6 +341,151 @@ void close_all()
 }
 
 // ---------------------------------------------------------------------------
+//  THE STALL WATCH: what every thread was doing when the pictures stopped
+// ---------------------------------------------------------------------------
+// Each thread says what it is doing (plat_doing / plat_done: the game's step, the
+// drawing's passes, a file opened or read, a lock waited for), told apart by its
+// stack. A thread of its own watches the time since the last picture shown: past
+// kStallUs (three display frames, two of them dropped) it notes what every thread
+// is doing, and again every kStallUs while it lasts; when the next picture is
+// shown, the main loop says how long the gap was, what that picture took, and
+// what was seen.
+constexpr u32 kSlots = 5, kDepth = 6, kStallUs = 50000;
+const char *const kSlotName[kSlots] = { "game", "drawing 1", "drawing 2", "sound", "watch" };
+struct Doing {
+    uintptr_t top = 0;                    // its stack: (top - size, top]
+    u32 size = 0;
+    volatile u32 depth = 0;
+    const char *what[kDepth];
+    char detail[kDepth][40];
+    u64 since[kDepth];                    // clock ticks
+};
+Doing g_doing[kSlots];
+volatile u64 g_last_picture = 0;          // clock ticks: the last picture shown
+volatile bool g_watch_quit = false;
+usys::Mutex g_seen_lock;
+char g_seen[2400];                        // what the watch saw, this gap
+u32 g_seen_len = 0, g_seen_last = 0;     // its length; where its last note starts
+
+void doing_is(u32 slot, u32 size)
+{
+    g_doing[slot].top = uintptr_t(__builtin_frame_address(0)) + 512;
+    g_doing[slot].size = size;
+}
+
+Doing *doing_mine()
+{
+    const uintptr_t sp = uintptr_t(__builtin_frame_address(0));
+    for (Doing &d : g_doing)
+        if (d.top && sp <= d.top && sp > d.top - d.size) return &d;
+    return nullptr;
+}
+
+extern "C" void plat_doing(const char *what, const char *detail)
+{
+    Doing *d = doing_mine();
+    if (!d) return;
+    const u32 n = d->depth;
+    if (n < kDepth)
+    {
+        d->what[n] = what;
+        d->detail[n][0] = 0;
+        if (detail)
+        {
+            const u32 l = u::strlen(detail);
+            const char *s = l < sizeof d->detail[n] ? detail : detail + l - (sizeof d->detail[n] - 1);
+            u32 i = 0;
+            for (; s[i] && i + 1 < sizeof d->detail[n]; ++i) d->detail[n][i] = s[i];
+            d->detail[n][i] = 0;
+        }
+        d->since[n] = clock().ticks;
+    }
+    __atomic_store_n(&d->depth, n + 1, __ATOMIC_RELEASE);
+}
+
+extern "C" void plat_done(void)
+{
+    Doing *d = doing_mine();
+    if (d && d->depth) __atomic_store_n(&d->depth, d->depth - 1, __ATOMIC_RELEASE);
+}
+
+// what every thread is doing, at `at` ms into the gap, onto g_seen
+void note_doing(u32 at_ms, const Clock &now)
+{
+    char line[400];
+    u32 n = 0;
+    auto put = [&](const char *s) { while (*s && n + 1 < sizeof line) line[n++] = *s++; };
+    auto num = [&](u32 v) { char t[12]; u32 k = 0; do { t[k++] = char('0' + v % 10); v /= 10; } while (v); while (k) { if (n + 1 < sizeof line) line[n++] = t[--k]; } };
+    put("  at "); num(at_ms); put(" ms:");
+    for (u32 s = 0; s < 4; ++s)
+    {
+        const Doing &d = g_doing[s];
+        if (!d.top) continue;
+        const u32 depth = d.depth < kDepth ? d.depth : kDepth;
+        put("\n    ["); put(kSlotName[s]); put(": ");
+        if (!depth) put("-");
+        for (u32 i = 0; i < depth; ++i)
+        {
+            if (i) put(" > ");
+            put(d.what[i]);
+            if (d.detail[i][0]) { put(" "); put(d.detail[i]); }
+        }
+        if (depth && now.per_us) { put(", "); num(u32((now.ticks - d.since[depth - 1]) / now.per_us / 1000)); put(" ms"); }
+        put("]");
+    }
+    line[n] = 0;
+    g_seen_lock.lock();
+    if (g_seen_len + n + 2 >= sizeof g_seen) g_seen_len = 0;       // the newest kept
+    g_seen_last = g_seen_len;
+    for (u32 i = 0; i < n && g_seen_len + 2 < sizeof g_seen; ++i) g_seen[g_seen_len++] = line[i];
+    if (g_seen_len + 1 < sizeof g_seen) g_seen[g_seen_len++] = '\n';
+    g_seen[g_seen_len] = 0;
+    g_seen_lock.unlock();
+}
+
+void watch_thread(u32)
+{
+    doing_is(4, 65536);
+    u64 gap_of = 0;                       // the picture the gap is after
+    u32 next_us = kStallUs;               // the next look, into the gap
+    while (!g_watch_quit)
+    {
+        sleep_ms(5);
+        const u64 last = g_last_picture;
+        const Clock now = clock();
+        if (!last || !now.per_us) continue;
+        if (last != gap_of) { gap_of = last; next_us = kStallUs; }
+        const u64 gap = (now.ticks - last) / now.per_us;
+        if (gap < next_us) continue;
+        next_us = u32(gap) + kStallUs;
+        note_doing(u32(gap / 1000), now);
+        // a hang: said now, not when (if ever) the next picture comes; after 1 s,
+        // and every 5 s after that
+        if (gap >= 1000000 && (gap - 1000000) % 5000000 < kStallUs)
+        {
+            Line().s("openlara: no picture for ").d(u32(gap / 1000)).s(" ms; what every thread is doing:").out();
+            g_seen_lock.lock();
+            const u32 from = g_seen_last;          // the note just made
+            char text[800];
+            u32 n = 0;
+            for (u32 i = from; i < g_seen_len && n + 1 < sizeof text; ++i) text[n++] = g_seen[i];
+            text[n] = 0;
+            g_seen_lock.unlock();
+            for (char *t = text; *t;)
+            {
+                char *e = t;
+                while (*e && *e != '\n') ++e;
+                const char c = *e;
+                *e = 0;
+                if (*t) Line().s(t).out();
+                if (!c) break;
+                t = e + 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 //  The sound: the game's 44.1 kHz, stretched to 48 kHz, into the ring
 // ---------------------------------------------------------------------------
 struct alignas(16) AudioBuf {
@@ -399,9 +544,12 @@ void audio_fill()
 
 void audio_thread(u32)
 {
+    doing_is(3, kAudioStack);
     while (!g_audio_quit)
     {
+        plat_doing("mixing", nullptr);
         audio_fill();
+        plat_done();
         sleep_ms(4);
     }
     g_audio_done = true;
@@ -540,7 +688,12 @@ void plat_mutex_lock(void *p)
     RMutex *m = static_cast<RMutex *>(p);
     const i32 me = thread_me();
     if (m->owner == me) { ++m->depth; return; }
-    m->m.lock();
+    if (!m->m.try_lock())
+    {
+        plat_doing("waiting for a lock", m->owner == 0 ? "(the game's thread has it)" : "(another thread has it)");
+        m->m.lock();
+        plat_done();
+    }
     m->owner = me;
     m->depth = 1;
 }
@@ -557,34 +710,48 @@ void plat_mutex_unlock(void *p)
 // ---------------------------------------------------------------------------
 // A job is fn(ctx, part) for parts [0, parts); every thread, this one too, takes
 // the next part until none is left. The helpers sleep on `g_job` (a futex) between
-// jobs; the caller sleeps on `g_left` until the last part is done. A helper that
-// wakes late finds the parts taken and goes back to sleep.
+// jobs; the caller sleeps on `g_left` until the last part is done. A part is taken
+// from `g_work`, the job's number and its next part in one word, by compare-and-
+// swap: a helper that wakes late, its job long done and the next one begun, finds
+// the number changed and takes nothing of the new job it has not read (jobs come
+// back to back: a part taken twice, or one counted for the wrong job, and the
+// caller waited forever).
 constexpr u32 kWorkers = 2, kWorkerStack = 65536;
 void (*volatile g_fn)(void *, int, int) = nullptr;
 void *volatile g_ctx = nullptr;
-volatile u32 g_parts = 0, g_next = 0, g_left = 0, g_job = 0;
+volatile u32 g_parts = 0, g_left = 0, g_job = 0;
+volatile u64 g_work = 0;                  // the job's number << 32 | its next part
 u32 g_workers = 0;
 
-void take_parts(int worker)
+void take_parts(int worker, u32 job)
 {
     for (;;)
     {
-        const u32 p = __atomic_fetch_add(&g_next, 1, __ATOMIC_ACQ_REL);
-        if (p >= g_parts) return;
-        g_fn(g_ctx, int(p), worker);
+        u64 w = __atomic_load_n(&g_work, __ATOMIC_ACQUIRE);
+        if (u32(w >> 32) != job) return;
+        void (*fn)(void *, int, int) = g_fn;
+        void *ctx = g_ctx;
+        const u32 parts = g_parts;
+        const u32 p = u32(w);
+        if (p >= parts) return;
+        if (!__atomic_compare_exchange_n(&g_work, &w, w + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        fn(ctx, int(p), worker);
         if (__atomic_sub_fetch(&g_left, 1, __ATOMIC_ACQ_REL) == 0) usys::futex_wake(&g_left, 1);
     }
 }
 
 void worker(u32 id)
 {
+    doing_is(1 + id, kWorkerStack);
     u32 seen = 0;
     for (;;)
     {
         u32 j;
         while ((j = __atomic_load_n(&g_job, __ATOMIC_ACQUIRE)) == seen) usys::futex_wait(&g_job, seen);
         seen = j;
-        take_parts(int(id) + 1);
+        plat_doing("the drawing's parts", nullptr);
+        take_parts(int(id) + 1, j);
+        plat_done();
     }
 }
 
@@ -598,10 +765,11 @@ void plat_parallel(void (*fn)(void *ctx, int part, int worker), void *ctx, int p
     g_ctx = ctx;
     g_parts = u32(parts);
     __atomic_store_n(&g_left, u32(parts), __ATOMIC_RELEASE);
-    __atomic_store_n(&g_next, 0u, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&g_job, 1, __ATOMIC_ACQ_REL);
+    const u32 job = __atomic_load_n(&g_job, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&g_work, u64(job) << 32, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_job, job, __ATOMIC_RELEASE);
     usys::futex_wake(&g_job, kWorkers);
-    take_parts(0);
+    take_parts(0, job);
     u32 left;
     while ((left = __atomic_load_n(&g_left, __ATOMIC_ACQUIRE)) != 0) usys::futex_wait(&g_left, left);
 }
@@ -611,6 +779,8 @@ void plat_parallel(void (*fn)(void *ctx, int part, int worker), void *ctx, int p
 int umain(const Args &args)
 {
     g_main_stack = uintptr_t(__builtin_frame_address(0));
+    g_doing[0].top = g_main_stack + 512;
+    g_doing[0].size = 1048576;
     g_args = &args;
     g_config = ucfg::load_cfg(args);
     g_state = new ucfg::State(args);
@@ -664,11 +834,13 @@ int umain(const Args &args)
         return 1;
     }
     sound_open();
+    const bool watching = thread_spawn(watch_thread, 0, 65536) >= 0;
 
     while (!ol_quit() && g_win >= 0)
     {
         events(false);
         const Clock t0 = clock();
+        plat_doing("the game's step", nullptr);
         const bool fresh = ol_update() != 0;
         if (fresh)
         {
@@ -679,16 +851,54 @@ int umain(const Args &args)
         }
         const Clock t1 = clock();
         const u32 upd = us_between(t0, t1);
+        plat_done();
         if (!fresh) { yield(); continue; }
         const u32 b = acquire();
         if (b == kBuffers) break;
         const Clock t2 = clock();
+        plat_doing("drawing", nullptr);
         ol_render(picture_in(b), int(g_stride / 4));
+        plat_done();
         const u32 ren = us_between(t2, clock());
         g_update_us += upd;  g_render_us += ren;
         g_span_update_us += upd;  g_span_render_us += ren;
         if (ren > g_span_render_max) g_span_render_max = ren;
         present(b);
+        // a gap: what the watch saw, and what this picture took
+        {
+            const Clock now = clock();
+            const u64 last = g_last_picture;
+            const u32 gap = last && now.per_us ? u32((now.ticks - last) / now.per_us) : 0;
+            if (gap > kStallUs && watching)
+            {
+                Line().s("openlara: stall: ").d(gap / 1000).s(" ms without a picture; this one: the game ")
+                      .d(upd / 1000).s(" ms, a buffer ").d(us_between(t1, t2) / 1000).s(" ms, the drawing ")
+                      .d(ren / 1000).s(" ms").out();
+                g_seen_lock.lock();
+                // a line at a time (the console's lines are short)
+                for (char *s = g_seen; *s;)
+                {
+                    char *e = s;
+                    while (*e && *e != '\n') ++e;
+                    const char c = *e;
+                    *e = 0;
+                    Line().s(s).out();
+                    if (!c) break;
+                    s = e + 1;
+                }
+                g_seen_len = 0;
+                g_seen[0] = 0;
+                g_seen_lock.unlock();
+            }
+            else if (g_seen_len)
+            {
+                g_seen_lock.lock();
+                g_seen_len = 0;
+                g_seen[0] = 0;
+                g_seen_lock.unlock();
+            }
+            g_last_picture = now.ticks;
+        }
         // every 5 s: what a picture took
         ++g_span_pictures;
         if (!g_span_started) { g_span_start = t0; g_span_started = true; }

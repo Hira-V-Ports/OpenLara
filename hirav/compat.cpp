@@ -30,6 +30,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include "hv_sys.h"
+#include "plat.h"
 
 [[noreturn]] static void fatal(const char *what)
 {
@@ -249,12 +250,21 @@ struct HvFile {
 	int64_t  pos;        // where the next read or write is, in the file
 	int64_t  buf_at;     // the file offset of buf[0]
 	uint32_t buf_len;    // valid bytes in buf
+	char     name[40];   // the path's end, for the stall watch
 	unsigned char buf[16384];
 };
 
 static bool is_console(FILE *f) { return f == stdout || f == stderr; }
 
+static FILE *fopen_(const char *path, const char *mode);
 FILE *fopen(const char *path, const char *mode)
+{
+	plat_doing("opening a file", path);
+	FILE *f = fopen_(path, mode);
+	plat_done();
+	return f;
+}
+static FILE *fopen_(const char *path, const char *mode)
 {
 	unsigned flags = HV_O_RDONLY;
 	if (mode[0] == 'w') flags = HV_O_WRONLY | HV_O_CREAT | HV_O_TRUNC;
@@ -269,6 +279,9 @@ FILE *fopen(const char *path, const char *mode)
 	h->pos = mode[0] == 'a' ? hv_seek(fd, 0, HV_SEEK_END) : 0;
 	h->buf_at = 0;
 	h->buf_len = 0;
+	const size_t pl = strlen(path);
+	strncpy(h->name, pl < sizeof h->name ? path : path + pl - (sizeof h->name - 1), sizeof h->name - 1);
+	h->name[sizeof h->name - 1] = 0;
 	return reinterpret_cast<FILE *>(h);
 }
 
@@ -304,13 +317,17 @@ size_t fread(void *out, size_t size, size_t count, FILE *f)
 		if (want >= sizeof h->buf)
 		{
 			const size_t n = want & ~size_t(sizeof h->buf - 1);
+			plat_doing("reading a file", h->name);
 			const int r = hv_read(h->fd, d, unsigned(n));
+			plat_done();
 			if (r <= 0) { h->eof = 1; break; }
 			d += r; got += size_t(r); want -= size_t(r); h->pos += r;
 			if (size_t(r) < n) { h->eof = 1; break; }
 			continue;
 		}
+		plat_doing("reading a file", h->name);
 		const int r = hv_read(h->fd, h->buf, sizeof h->buf);
+		plat_done();
 		if (r <= 0) { h->eof = 1; h->buf_len = 0; break; }
 		h->buf_at = h->pos;
 		h->buf_len = uint32_t(r);

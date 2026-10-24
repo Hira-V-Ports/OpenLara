@@ -29,9 +29,13 @@
 // blending, faces that cross the near plane (they were dropped whole), the
 // trapezoid warp of room quads (the GL path's projective texCoord.zw), the GL
 // path's light and fog, and without the shading table's 32 steps.
+#include <stddef.h>
 #include "core.h"
 #include "raster.h"
 #include "plat.h"
+#if defined(__riscv_vector)
+#include <riscv_vector.h>
+#endif
 
 #define PROFILE_MARKER(title)
 #define PROFILE_LABEL(id, name, label)
@@ -113,7 +117,9 @@ namespace GAPI {
             m.mem  = new uint64_t[ra::kMipTexels];
         }
         const uint64 t0 = plat_time_us();
+        plat_doing("making the tiles' mip chains", NULL);
         plat_parallel(prepareTile, &p, count);
+        plat_done();
         swMipCount += count;
         char line[80];
         snprintf(line, sizeof(line), "gapi: %d tiles' mip chains in %d ms", count, int((plat_time_us() - t0) / 1000));
@@ -369,10 +375,10 @@ namespace GAPI {
         LightSetup    ls;
         const Vertex  *vb;                // the range's vertices (vStart applied) and indices,
         const Index   *ib;                // or NULL: in the frame's copy (dynamic meshes), at
-        int           vOff, iOff;         // vOff and iOff
-        int           iCount, vCount;
-        // made by the preparing step: which thread's list, where in it, how many
-        int           worker, first, count;
+        int           vOff, iOff;         // vOff (its vertex vMin there) and iOff
+        int           iCount, vMin, vCount;           // the vertices named: [vMin, vMin + vCount)
+        // the preparing step's: its parts of triangles (frameTParts)
+        int           tFirst, tCount;
     };
 
     // The frame in the game's order: a draw (its record) or a clear
@@ -452,14 +458,34 @@ namespace GAPI {
         p.a  = f0 - p.bx * (x[0] - 0.5f) - p.by * (y[0] - 0.5f);
     }
 
-    // A drawing thread's own: its faces, its vertex cache, its counts
+    // A PART'S VERTICES: the ones its triangles name, first to last (a window: the
+    // game's meshes keep a face's vertices together, ~35 for 128 triangles), each
+    // transformed, projected and lit once, into its thread's scratch -- what a CV
+    // holds, a value an array (CV's order), small and so always in the cache. (The
+    // whole frame's in arrays of their own cost more in cache misses than the work.)
+    enum { V_COUNT = int(sizeof(CV) / sizeof(float)), kWindow = 512 };
+    enum { CV_X, CV_Y, CV_Z, CV_W, CV_U, CV_V, CV_QU, CV_QV, CV_L, CV_F, CV_R, CV_G, CV_B, CV_A, CV_SX, CV_SY, CV_IW };
+
+    inline void cvFrom(CV &o, float *const *a, int i) {
+        float *d = &o.x;
+        for (int k = 0; k < V_COUNT; k++) d[k] = a[k][i];
+    }
+
+    // A drawing thread's own: its faces, its vertices' scratch, its counts
     struct Worker {
         ra::Tri *tris;  int triCount, triCap;
-        CV      *cache; int *stampPos, *stampAttr; int cacheCap, generation;
+        float   *sv[V_COUNT];             // kWindow each
         int     culled, clipped;
     };
     Worker  *workers = NULL;
     int     workerCount = 0;
+    int     prepStop = 0;                 // (the replay: 1 the triangles left out, 2 all but their rejection)
+
+    // A part of the preparing step's work, a thread's at a time: a recorded draw's
+    // triangles [from, to), and the list they went to
+    struct Part { int rec, from, to, worker, first, count; };
+    Part   *frameTParts = NULL;  int frameTPartCount = 0, frameTPartCap = 0;
+    static const int kTriPart = 128;
 
     void workersFor(int n) {
         if (n <= workerCount) return;
@@ -469,6 +495,8 @@ namespace GAPI {
             memcpy(w, workers, sizeof(Worker) * workerCount);
             delete[] workers;
         }
+        for (int i = workerCount; i < n; i++)
+            for (int k = 0; k < V_COUNT; k++) w[i].sv[k] = new float[kWindow];
         workers = w;
         workerCount = n;
     }
@@ -542,116 +570,305 @@ namespace GAPI {
         plane(t.a, sx, sy, a.a, b.a, c.a, inv);
     }
 
-    // One recorded draw made into faces, in thread `wk`'s list
-    void prepare(Worker &wk, Rec &r) {
-        const Vertex *vb = r.vb ? r.vb : frameVerts + r.vOff;
-        const Index  *ib = r.ib ? r.ib : frameIdx + r.iOff;
-        const Draw   &d  = r.d;
-
-        // THE RANGE'S VERTICES, each done once and in two steps: its position for
-        // every triangle that names it, its light and the rest only for a triangle
-        // that will be drawn (most are not: off the screen, or facing away)
-        if (r.vCount > wk.cacheCap) {
-            delete[] wk.cache;
-            delete[] wk.stampPos;
-            delete[] wk.stampAttr;
-            wk.cacheCap  = max(r.vCount, wk.cacheCap * 2);
-            wk.cache     = new CV[wk.cacheCap];
-            wk.stampPos  = new int[wk.cacheCap];
-            wk.stampAttr = new int[wk.cacheCap];
-            memset(wk.stampPos, 0, sizeof(int) * wk.cacheCap);
-            memset(wk.stampAttr, 0, sizeof(int) * wk.cacheCap);
-            wk.generation = 0;
+    // A vertex, by the scalar code (the vector unit's, vertexBlock(), does the same)
+    void vertexOne(const Rec &r, const Vertex &v, float *const *out, int at) {
+        const Draw &d = r.d;
+        CV o;
+        const vec4 c = r.m * vec4(float(v.coord.x), float(v.coord.y), float(v.coord.z), 1.0f);
+        o.x = c.x;  o.y = c.y;  o.z = c.z;  o.w = c.w;
+        project(o);
+        if (d.mode == ra::RGBA) {
+            o.u = float(v.texCoord.x) * (1.0f / 32767.0f) * float(d.tw);
+            o.v = float(v.texCoord.y) * (1.0f / 32767.0f) * float(d.th);
+        } else {
+            o.u = float(v.texCoord.x) + 0.5f;     // texel centres: the corners are the first and last texels
+            o.v = float(v.texCoord.y) + 0.5f;
         }
-        const int gen = ++wk.generation;
-        CV *cache = wk.cache;
-        int *stampPos = wk.stampPos, *stampAttr = wk.stampAttr;
-
-        auto posAt = [&](int index) -> const CV& {
-            CV &o = cache[index];
-            if (stampPos[index] == gen) return o;
-            stampPos[index] = gen;
-            const Vertex &v = vb[index];
-            vec4 c = r.m * vec4(float(v.coord.x), float(v.coord.y), float(v.coord.z), 1.0f);
-            o.x = c.x;  o.y = c.y;  o.z = c.z;  o.w = c.w;
-            project(o);
-            return o;
-        };
-
-        auto vertexAt = [&](int index) -> const CV& {
-            CV &o = cache[index];
-            if (stampAttr[index] == gen) return o;
-            stampAttr[index] = gen;
-            const Vertex &v = vb[index];
-            if (d.mode == ra::RGBA) {
-                o.u = float(v.texCoord.x) * (1.0f / 32767.0f) * float(d.tw);
-                o.v = float(v.texCoord.y) * (1.0f / 32767.0f) * float(d.th);
-            } else {
-                o.u = float(v.texCoord.x) + 0.5f;     // texel centres: the corners are the first and last texels
-                o.v = float(v.texCoord.y) + 0.5f;
+        o.qu = (v.texCoord.z > 0) ? float(v.texCoord.z) * (1.0f / 32767.0f) : 1.0f;
+        o.qv = (v.texCoord.w > 0) ? float(v.texCoord.w) * (1.0f / 32767.0f) : 1.0f;
+        if (d.mode == ra::RGBA && r.ls.type == 1) {
+            // a FLASH's colour, as the GL path's: the vertex colour x material.x x 2
+            // + material.w (the blob shadow under a model: a multiply, darkest in
+            // the middle)
+            o.l = 128.0f;
+            o.f = 1.0f;
+            const float k = r.ls.matX * 2.0f * (1.0f / 255.0f), add = r.ls.matW;
+            o.r = clamp(float(v.color.x) * k + add, 0.0f, 1.0f) * 255.0f;
+            o.g = clamp(float(v.color.y) * k + add, 0.0f, 1.0f) * 255.0f;
+            o.b = clamp(float(v.color.z) * k + add, 0.0f, 1.0f) * 255.0f;
+            o.a = 255.0f;
+        } else if (d.mode == ra::RGBA) {
+            o.l = 128.0f;
+            o.f = 1.0f;
+            o.r = float(v.light.x);  o.g = float(v.light.y);  o.b = float(v.light.z);
+            o.a = float(v.light.w) * r.alphaMat;
+        } else {
+            if (r.shading)
+                shade(r.ls, v, d.mode == ra::FLAT || (v.color.x == 255 && v.color.y == 255 && v.color.z == 255), o.l, o.f);
+            else {
+                o.l = 128.0f;                       // unshaded: the palette as it is
+                o.f = 1.0f;
             }
-            o.qu = (v.texCoord.z > 0) ? float(v.texCoord.z) * (1.0f / 32767.0f) : 1.0f;
-            o.qv = (v.texCoord.w > 0) ? float(v.texCoord.w) * (1.0f / 32767.0f) : 1.0f;
-            if (d.mode == ra::RGBA && r.ls.type == 1) {
-                // a FLASH's colour, as the GL path's: the vertex colour x material.x x 2
-                // + material.w (the blob shadow under a model: a multiply, darkest in
-                // the middle)
-                o.l = 128.0f;
-                o.f = 1.0f;
-                const float k = r.ls.matX * 2.0f * (1.0f / 255.0f), add = r.ls.matW;
-                o.r = clamp(float(v.color.x) * k + add, 0.0f, 1.0f) * 255.0f;
-                o.g = clamp(float(v.color.y) * k + add, 0.0f, 1.0f) * 255.0f;
-                o.b = clamp(float(v.color.z) * k + add, 0.0f, 1.0f) * 255.0f;
-                o.a = 255.0f;
-            } else if (d.mode == ra::RGBA) {
-                o.l = 128.0f;
-                o.f = 1.0f;
-                o.r = float(v.light.x);  o.g = float(v.light.y);  o.b = float(v.light.z);
-                o.a = float(v.light.w) * r.alphaMat;
+            o.r = o.g = o.b = 255.0f;
+            o.a = float(v.light.w) * r.alphaMat;
+        }
+        const float *s = &o.x;
+        for (int k = 0; k < V_COUNT; k++) out[k][at] = s[k];
+    }
+
+#if defined(__riscv_vector)
+    typedef vfloat32m2_t VF;
+    typedef vuint32m2_t  VU;
+    typedef vbool16_t    VM;
+    inline VF vsplat(float f, size_t vl) { return __riscv_vfmv_v_f_f32m2(f, vl); }
+    // 1/x and 1/sqrt(x): the 7-bit estimates and two Newton steps each, ~21 bits
+    inline VF vrcp(VF x, size_t vl) {
+        VF w = __riscv_vfrec7_v_f32m2(x, vl);
+        for (int i = 0; i < 2; i++) w = __riscv_vfmul_vv_f32m2(w, __riscv_vfnmsac_vv_f32m2(vsplat(2.0f, vl), x, w, vl), vl);
+        return w;
+    }
+    inline VF vrsqrt(VF x, size_t vl) {
+        VF y = __riscv_vfrsqrt7_v_f32m2(x, vl);
+        const VF hx = __riscv_vfmul_vf_f32m2(x, 0.5f, vl);
+        for (int i = 0; i < 2; i++)
+            y = __riscv_vfmul_vv_f32m2(y, __riscv_vfnmsac_vv_f32m2(vsplat(1.5f, vl), hx, __riscv_vfmul_vv_f32m2(y, y, vl), vl), vl);
+        return y;
+    }
+    // fastExp(), in lanes
+    inline VF vfastExp(VF x, size_t vl) {
+        const VF t = __riscv_vfmul_vf_f32m2(x, 1.44269504f, vl);
+        const vint32m2_t i = __riscv_vfcvt_x_f_v_i32m2_rm(t, __RISCV_FRM_RDN, vl);
+        const VF f = __riscv_vfsub_vv_f32m2(t, __riscv_vfcvt_f_x_v_f32m2(i, vl), vl);
+        VF p = __riscv_vfmadd_vf_f32m2(f, 0.0781446f, vsplat(0.2261198f, vl), vl);
+        p = __riscv_vfmadd_vv_f32m2(p, f, vsplat(0.6951786f, vl), vl);
+        p = __riscv_vfmadd_vv_f32m2(p, f, vsplat(1.0f, vl), vl);
+        const VF e = __riscv_vreinterpret_v_i32m2_f32m2(__riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(i, 127, vl), 23, vl));
+        return __riscv_vfmerge_vfm_f32m2(__riscv_vfmul_vv_f32m2(p, e, vl), 0.0f, __riscv_vmflt_vf_f32m2_b16(x, -80.0f, vl), vl);
+    }
+    inline VF vclamp(VF x, float lo, float hi, size_t vl) {
+        return __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(x, lo, vl), hi, vl);
+    }
+
+    // n vertices of a recorded draw, from vb, into out[][0, n), 32 at a time:
+    // vertexOne() in lanes (shade() too), the vertices' fields read with strided loads
+    void vertexBlock(const Rec &r, const Vertex *vb, int n, float *const *out) {
+        const Draw &d = r.d;
+        const LightSetup &ls = r.ls;
+        const mat4 &m = r.m;
+        const bool rgba = d.mode == ra::RGBA, flash = rgba && ls.type == 1, shaded = !rgba && r.shading;
+        const float tus = float(d.tw) * (1.0f / 32767.0f), tvs = float(d.th) * (1.0f / 32767.0f);
+        float *const *o = out;
+        const char *src = reinterpret_cast<const char*>(vb);
+        const ptrdiff_t st = ptrdiff_t(sizeof(Vertex));
+        // each 32 vertices first copied whole, loads in a row (the vector unit's
+        // strided loads take their cache misses one element at a time: from memory
+        // the vertices cost ~4x what they do from the cache)
+        Vertex here[32];
+        for (int i = 0; i < n;) {
+            const size_t vl = __riscv_vsetvl_e32m2(size_t(n - i));
+            ra::copy(here, src + size_t(i) * sizeof(Vertex), vl * sizeof(Vertex));
+            const char *q = reinterpret_cast<const char*>(here);
+            auto s16 = [&](size_t off) {
+                return __riscv_vfwcvt_f_x_v_f32m2(__riscv_vlse16_v_i16m1(reinterpret_cast<const int16_t*>(q + off), st, vl), vl);
+            };
+            auto word = [&](size_t off) { return __riscv_vlse32_v_u32m2(reinterpret_cast<const uint32_t*>(q + off), st, vl); };
+            auto byte = [&](VU w, int k) {
+                return __riscv_vfcvt_f_xu_v_f32m2(__riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(w, size_t(8 * k), vl), 0xFF, vl), vl);
+            };
+            auto put = [&](int k, VF v) { __riscv_vse32_v_f32m2(o[k] + i, v, vl); };
+            // the position: m x (p, 1); on the screen, and 1/w, where w > 0
+            const size_t pc = offsetof(Vertex, coord), pn = offsetof(Vertex, normal), pt = offsetof(Vertex, texCoord);
+            const VF px = s16(pc), py = s16(pc + 2), pz = s16(pc + 4);
+            auto row = [&](float a, float b, float c, float e) {
+                return __riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(vsplat(e, vl), a, px, vl), b, py, vl), c, pz, vl);
+            };
+            const VF cx = row(m.e00, m.e01, m.e02, m.e03), cy = row(m.e10, m.e11, m.e12, m.e13);
+            const VF cz = row(m.e20, m.e21, m.e22, m.e23), cw = row(m.e30, m.e31, m.e32, m.e33);
+            const VF iw = __riscv_vfmerge_vfm_f32m2(vrcp(cw, vl), 0.0f, __riscv_vmfle_vf_f32m2_b16(cw, 0.0f, vl), vl);
+            put(CV_X, cx);  put(CV_Y, cy);  put(CV_Z, cz);  put(CV_W, cw);
+            put(CV_IW, iw);
+            put(CV_SX, __riscv_vfmul_vv_f32m2(cx, iw, vl));
+            put(CV_SY, __riscv_vfmul_vv_f32m2(cy, iw, vl));
+            // the texture coordinates and their warp
+            const VF tx = s16(pt), ty = s16(pt + 2), tz = s16(pt + 4), tw = s16(pt + 6);
+            put(CV_U, rgba ? __riscv_vfmul_vf_f32m2(tx, tus, vl) : __riscv_vfadd_vf_f32m2(tx, 0.5f, vl));
+            put(CV_V, rgba ? __riscv_vfmul_vf_f32m2(ty, tvs, vl) : __riscv_vfadd_vf_f32m2(ty, 0.5f, vl));
+            put(CV_QU, __riscv_vfmerge_vfm_f32m2(__riscv_vfmul_vf_f32m2(tz, 1.0f / 32767.0f, vl), 1.0f, __riscv_vmfle_vf_f32m2_b16(tz, 0.0f, vl), vl));
+            put(CV_QV, __riscv_vfmerge_vfm_f32m2(__riscv_vfmul_vf_f32m2(tw, 1.0f / 32767.0f, vl), 1.0f, __riscv_vmfle_vf_f32m2_b16(tw, 0.0f, vl), vl));
+            // the light and the colour
+            const VU col = word(offsetof(Vertex, color)), lit = word(offsetof(Vertex, light));
+            VF l = vsplat(128.0f, vl), f = vsplat(1.0f, vl);
+            if (flash) {
+                const float k = ls.matX * 2.0f * (1.0f / 255.0f), add = ls.matW;
+                auto ch = [&](int c) { return __riscv_vfmul_vf_f32m2(vclamp(__riscv_vfmadd_vf_f32m2(byte(col, c), k, vsplat(add, vl), vl), 0.0f, 1.0f, vl), 255.0f, vl); };
+                put(CV_R, ch(0));  put(CV_G, ch(1));  put(CV_B, ch(2));  put(CV_A, vsplat(255.0f, vl));
+            } else if (rgba) {
+                put(CV_R, byte(lit, 0));  put(CV_G, byte(lit, 1));  put(CV_B, byte(lit, 2));
+                put(CV_A, __riscv_vfmul_vf_f32m2(byte(lit, 3), r.alphaMat, vl));
             } else {
-                if (r.shading)
-                    shade(r.ls, v, d.mode == ra::FLAT || (v.color.x == 255 && v.color.y == 255 && v.color.z == 255), o.l, o.f);
-                else {
-                    o.l = 128.0f;                       // unshaded: swLit[][0], the palette as it is
-                    o.f = 1.0f;
+                if (shaded) {
+                    // shade(): the normal made unit; the diffuse; the light by the kind
+                    VF nx = s16(pn), ny = s16(pn + 2), nz = s16(pn + 4);
+                    const VF nl2 = __riscv_vfmacc_vv_f32m2(__riscv_vfmacc_vv_f32m2(__riscv_vfmul_vv_f32m2(nx, nx, vl), ny, ny, vl), nz, nz, vl);
+                    const VF ni = __riscv_vfmerge_vfm_f32m2(vrsqrt(nl2, vl), 0.0f, __riscv_vmfle_vf_f32m2_b16(nl2, 0.0f, vl), vl);
+                    nx = __riscv_vfmul_vv_f32m2(nx, ni, vl);  ny = __riscv_vfmul_vv_f32m2(ny, ni, vl);  nz = __riscv_vfmul_vv_f32m2(nz, ni, vl);
+                    VF dif = __riscv_vfmul_vf_f32m2(__riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(byte(col, 0), byte(col, 1), vl), byte(col, 2), vl), 1.0f / 765.0f, vl);
+                    if (d.mode == ra::FLAT) dif = vsplat(1.0f, vl);
+                    else dif = __riscv_vfmerge_vfm_f32m2(dif, 1.0f, __riscv_vmseq_vx_u32m2_b16(__riscv_vand_vx_u32m2(col, 0x00FFFFFFu, vl), 0x00FFFFFFu, vl), vl);
+                    dif = __riscv_vfmul_vf_f32m2(dif, ls.matX * 2.0f, vl);
+                    const VF vlight = __riscv_vfmul_vf_f32m2(__riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(byte(lit, 0), byte(lit, 1), vl), byte(lit, 2), vl), 1.0f / 765.0f, vl);
+                    // a light: its intensity x max(0, n.l) x max(0, 1 - |l|^2), l = (pos - p) x radius
+                    auto term = [&](VF L, int li, VF ex, VF ey, VF ez) {
+                        if (ls.intensity[li] <= 0.0f) return L;
+                        const VF lx = __riscv_vfmul_vf_f32m2(__riscv_vfrsub_vf_f32m2(px, ls.pos[li].x, vl), ls.radius[li], vl);
+                        const VF ly = __riscv_vfmul_vf_f32m2(__riscv_vfrsub_vf_f32m2(py, ls.pos[li].y, vl), ls.radius[li], vl);
+                        const VF lz = __riscv_vfmul_vf_f32m2(__riscv_vfrsub_vf_f32m2(pz, ls.pos[li].z, vl), ls.radius[li], vl);
+                        const VF att = __riscv_vfmacc_vv_f32m2(__riscv_vfmacc_vv_f32m2(__riscv_vfmul_vv_f32m2(lx, lx, vl), ly, ly, vl), lz, lz, vl);
+                        const VF lum = __riscv_vfmul_vv_f32m2(__riscv_vfmacc_vv_f32m2(__riscv_vfmacc_vv_f32m2(
+                            __riscv_vfmul_vv_f32m2(ex, lx, vl), ey, ly, vl), ez, lz, vl), vrsqrt(att, vl), vl);
+                        const VM ok = __riscv_vmand_mm_b16(__riscv_vmand_mm_b16(__riscv_vmflt_vf_f32m2_b16(att, 1.0f, vl),
+                            __riscv_vmfgt_vf_f32m2_b16(att, 0.0f, vl), vl), __riscv_vmfgt_vf_f32m2_b16(lum, 0.0f, vl), vl);
+                        const VF t = __riscv_vfmul_vf_f32m2(__riscv_vfmul_vv_f32m2(lum, __riscv_vfrsub_vf_f32m2(att, 1.0f, vl), vl), ls.intensity[li], vl);
+                        return __riscv_vfadd_vv_f32m2_mu(ok, L, L, t, vl);
+                    };
+                    VF L;
+                    switch (ls.type) {
+                        case 3 :                      // Shader::ENTITY
+                            L = vsplat(ls.matY, vl);
+                            for (int li = 0; li < MAX_LIGHTS; li++) L = term(L, li, nx, ny, nz);
+                            break;
+                        case 2 :                      // Shader::ROOM
+                            L = vlight;
+                            for (int li = 1; li < MAX_LIGHTS; li++) L = term(L, li, nx, ny, nz);
+                            break;
+                        case 0 : {                    // Shader::SPRITE: lit toward the eye
+                            VF ex = __riscv_vfrsub_vf_f32m2(px, ls.view.x, vl), ey = __riscv_vfrsub_vf_f32m2(py, ls.view.y, vl);
+                            VF ez = __riscv_vfrsub_vf_f32m2(pz, ls.view.z, vl);
+                            const VF e2 = __riscv_vfmacc_vv_f32m2(__riscv_vfmacc_vv_f32m2(__riscv_vfmul_vv_f32m2(ex, ex, vl), ey, ey, vl), ez, ez, vl);
+                            const VF ei = __riscv_vfmerge_vfm_f32m2(vrsqrt(e2, vl), 0.0f, __riscv_vmfle_vf_f32m2_b16(e2, 0.0f, vl), vl);
+                            ex = __riscv_vfmul_vv_f32m2(ex, ei, vl);  ey = __riscv_vfmul_vv_f32m2(ey, ei, vl);  ez = __riscv_vfmul_vv_f32m2(ez, ei, vl);
+                            L = __riscv_vfmul_vf_f32m2(vlight, ls.matY, vl);
+                            for (int li = 1; li < MAX_LIGHTS; li++) L = term(L, li, ex, ey, ez);
+                            break;
+                        }
+                        case 1 :                      // Shader::FLASH: unlit
+                            dif = __riscv_vfadd_vf_f32m2(dif, ls.matW, vl);
+                            L = vsplat(1.0f, vl);
+                            break;
+                        default :
+                            L = vsplat(1.0f, vl);
+                    }
+                    VF b = __riscv_vfmul_vv_f32m2(dif, L, vl);
+                    if (ls.fogDensity > 0.0f) {
+                        const VF ex = __riscv_vfrsub_vf_f32m2(px, ls.view.x, vl), ey = __riscv_vfrsub_vf_f32m2(py, ls.view.y, vl);
+                        const VF ez = __riscv_vfrsub_vf_f32m2(pz, ls.view.z, vl);
+                        const VF dist = __riscv_vfsqrt_v_f32m2(__riscv_vfmacc_vv_f32m2(__riscv_vfmacc_vv_f32m2(__riscv_vfmul_vv_f32m2(ex, ex, vl), ey, ey, vl), ez, ez, vl), vl);
+                        f = vfastExp(__riscv_vfmul_vf_f32m2(dist, -ls.fogDensity, vl), vl);
+                        if (ls.fogBlack) { b = __riscv_vfmul_vv_f32m2(b, f, vl); f = vsplat(1.0f, vl); }
+                    }
+                    l = vclamp(__riscv_vfmul_vf_f32m2(b, 128.0f, vl), 0.0f, 255.0f, vl);
                 }
-                o.r = o.g = o.b = 255.0f;
-                o.a = float(v.light.w) * r.alphaMat;
+                put(CV_R, vsplat(255.0f, vl));  put(CV_G, vsplat(255.0f, vl));  put(CV_B, vsplat(255.0f, vl));
+                put(CV_A, __riscv_vfmul_vf_f32m2(byte(lit, 3), r.alphaMat, vl));
             }
-            return o;
-        };
+            put(CV_L, l);
+            put(CV_F, f);
+            i += int(vl);
+        }
+    }
+#else
+    void vertexBlock(const Rec &r, const Vertex *vb, int n, float *const *out) {
+        for (int i = 0; i < n; i++) vertexOne(r, vb[i], out, i);
+    }
+#endif
 
+    // Triangles [from, to) of a recorded draw made into faces, in thread `wk`'s list,
+    // their vertices those named lo .. hi (fewer than kWindow)
+    void triangles(Worker &wk, const Rec &r, const Vertex *vb, const Index *ib, int from, int to, int lo, int hi) {
+        const Draw   &d  = r.d;
         const short4 clip = d.clip;
         const float cx0 = clip.x, cx1 = clip.z, cy0 = clip.y, cy1 = clip.w;
-        for (int i = 0; i + 2 < r.iCount; i += 3) {
-            {
-                // FIRST THE POSITIONS: behind the eye, past one edge of the scissor,
-                // or (in front of the near plane) facing away -- nothing to draw, and
-                // nothing to light
-                const CV &a = posAt(ib[i]), &b = posAt(ib[i + 1]), &c = posAt(ib[i + 2]);
-                if (a.z < 0.0f && b.z < 0.0f && c.z < 0.0f) continue;
-                if (a.w > 0.0f && b.w > 0.0f && c.w > 0.0f) {
-                    if ((a.x < cx0 * a.w && b.x < cx0 * b.w && c.x < cx0 * c.w) ||
-                        (a.x > cx1 * a.w && b.x > cx1 * b.w && c.x > cx1 * c.w) ||
-                        (a.y < cy0 * a.w && b.y < cy0 * b.w && c.y < cy0 * c.w) ||
-                        (a.y > cy1 * a.w && b.y > cy1 * b.w && c.y > cy1 * c.w)) {
-                        wk.clipped++;
+        // the vertices, into the scratch: vertex `index` at [index - lo]
+        float *const *A = wk.sv;
+        vertexBlock(r, vb + lo, hi - lo + 1, A);
+        if (prepStop == 1) return;
+        const int base = -lo;
+
+        // FIRST THE POSITIONS: behind the eye, past one edge of the scissor, or (in
+        // front of the near plane) facing away -- nothing to draw. The vector unit
+        // tests 32 triangles at a time (the vertices' values gathered); the numbers
+        // of the rest go to `keep`.
+        int keep[kTriPart], kept = 0;
+#if defined(__riscv_vector)
+        {
+            const float *SX = A[CV_SX] + base, *SY = A[CV_SY] + base, *Z = A[CV_Z] + base, *W = A[CV_W] + base;
+            Index tri[3 * 32];
+            for (int t = from; t < to;) {
+                const size_t vl = __riscv_vsetvl_e32m2(size_t(to - t));
+                ra::copy(tri, ib + 3 * t, vl * 3 * sizeof(Index));     // (as the vertices: loads in a row first)
+                auto idx = [&](int k) {
+                    return __riscv_vsll_vx_u32m2(__riscv_vwcvtu_x_x_v_u32m2(__riscv_vlse16_v_u16m1(tri + k, 6, vl), vl), 2, vl);
+                };
+                const VU oa = idx(0), ob = idx(1), oc = idx(2);
+                auto g = [&](const float *a, VU o) { return __riscv_vluxei32_v_f32m2(a, o, vl); };
+                const VF za = g(Z, oa), zb = g(Z, ob), zc = g(Z, oc), wa = g(W, oa), wb = g(W, ob), wc = g(W, oc);
+                const VF xa = g(SX, oa), xb = g(SX, ob), xc = g(SX, oc), ya = g(SY, oa), yb = g(SY, ob), yc = g(SY, oc);
+                auto all3 = [&](VM a, VM b, VM c) { return __riscv_vmand_mm_b16(__riscv_vmand_mm_b16(a, b, vl), c, vl); };
+                const VM behind = all3(__riscv_vmflt_vf_f32m2_b16(za, 0.0f, vl), __riscv_vmflt_vf_f32m2_b16(zb, 0.0f, vl), __riscv_vmflt_vf_f32m2_b16(zc, 0.0f, vl));
+                const VM allPos = all3(__riscv_vmfgt_vf_f32m2_b16(wa, 0.0f, vl), __riscv_vmfgt_vf_f32m2_b16(wb, 0.0f, vl), __riscv_vmfgt_vf_f32m2_b16(wc, 0.0f, vl));
+                VM off = all3(__riscv_vmflt_vf_f32m2_b16(xa, cx0, vl), __riscv_vmflt_vf_f32m2_b16(xb, cx0, vl), __riscv_vmflt_vf_f32m2_b16(xc, cx0, vl));
+                off = __riscv_vmor_mm_b16(off, all3(__riscv_vmfgt_vf_f32m2_b16(xa, cx1, vl), __riscv_vmfgt_vf_f32m2_b16(xb, cx1, vl), __riscv_vmfgt_vf_f32m2_b16(xc, cx1, vl)), vl);
+                off = __riscv_vmor_mm_b16(off, all3(__riscv_vmflt_vf_f32m2_b16(ya, cy0, vl), __riscv_vmflt_vf_f32m2_b16(yb, cy0, vl), __riscv_vmflt_vf_f32m2_b16(yc, cy0, vl)), vl);
+                off = __riscv_vmor_mm_b16(off, all3(__riscv_vmfgt_vf_f32m2_b16(ya, cy1, vl), __riscv_vmfgt_vf_f32m2_b16(yb, cy1, vl), __riscv_vmfgt_vf_f32m2_b16(yc, cy1, vl)), vl);
+                off = __riscv_vmandn_mm_b16(__riscv_vmand_mm_b16(off, allPos, vl), behind, vl);
+                const VM front = __riscv_vmand_mm_b16(allPos, all3(__riscv_vmfge_vf_f32m2_b16(za, 0.0f, vl), __riscv_vmfge_vf_f32m2_b16(zb, 0.0f, vl), __riscv_vmfge_vf_f32m2_b16(zc, 0.0f, vl)), vl);
+                const VF area = __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(__riscv_vfsub_vv_f32m2(xb, xa, vl), __riscv_vfsub_vv_f32m2(yc, ya, vl), vl),
+                                                       __riscv_vfmul_vv_f32m2(__riscv_vfsub_vv_f32m2(xc, xa, vl), __riscv_vfsub_vv_f32m2(yb, ya, vl), vl), vl);
+                VM away = r.cull == RS_CULL_FRONT ? __riscv_vmflt_vf_f32m2_b16(area, 0.0f, vl) :
+                          r.cull == RS_CULL_BACK  ? __riscv_vmfgt_vf_f32m2_b16(area, 0.0f, vl) : __riscv_vmclr_m_b16(vl);
+                away = __riscv_vmandn_mm_b16(__riscv_vmandn_mm_b16(__riscv_vmand_mm_b16(away, front, vl), off, vl), behind, vl);
+                const VM gone = __riscv_vmor_mm_b16(__riscv_vmor_mm_b16(behind, off, vl), away, vl);
+                const VM kept_m = __riscv_vmnot_m_b16(gone, vl);
+                const VU num = __riscv_vadd_vx_u32m2(__riscv_vid_v_u32m2(vl), uint32_t(t), vl);
+                __riscv_vse32_v_u32m2(reinterpret_cast<uint32_t*>(keep + kept), __riscv_vcompress_vm_u32m2(num, kept_m, vl), __riscv_vcpop_m_b16(kept_m, vl));
+                kept += int(__riscv_vcpop_m_b16(kept_m, vl));
+                wk.clipped += int(__riscv_vcpop_m_b16(off, vl));
+                wk.culled  += int(__riscv_vcpop_m_b16(away, vl));
+                t += int(vl);
+            }
+        }
+#else
+        for (int t = from; t < to; t++) {
+            CV a, b, c;
+            cvFrom(a, A, base + ib[3 * t]);  cvFrom(b, A, base + ib[3 * t + 1]);  cvFrom(c, A, base + ib[3 * t + 2]);
+            if (a.z < 0.0f && b.z < 0.0f && c.z < 0.0f) continue;
+            if (a.w > 0.0f && b.w > 0.0f && c.w > 0.0f) {
+                if ((a.sx < cx0 && b.sx < cx0 && c.sx < cx0) || (a.sx > cx1 && b.sx > cx1 && c.sx > cx1) ||
+                    (a.sy < cy0 && b.sy < cy0 && c.sy < cy0) || (a.sy > cy1 && b.sy > cy1 && c.sy > cy1)) {
+                    wk.clipped++;
+                    continue;
+                }
+                if (a.z >= 0.0f && b.z >= 0.0f && c.z >= 0.0f) {
+                    const float area = (b.sx - a.sx) * (c.sy - a.sy) - (c.sx - a.sx) * (b.sy - a.sy);
+                    if ((r.cull == RS_CULL_FRONT && area < 0.0f) || (r.cull == RS_CULL_BACK && area > 0.0f)) {
+                        wk.culled++;
                         continue;
-                    }
-                    if (a.z >= 0.0f && b.z >= 0.0f && c.z >= 0.0f) {
-                        const float area = (b.sx - a.sx) * (c.sy - a.sy) - (c.sx - a.sx) * (b.sy - a.sy);
-                        if ((r.cull == RS_CULL_FRONT && area < 0.0f) || (r.cull == RS_CULL_BACK && area > 0.0f)) {
-                            wk.culled++;
-                            continue;
-                        }
                     }
                 }
             }
-            const CV &a = vertexAt(ib[i]), &b = vertexAt(ib[i + 1]), &c = vertexAt(ib[i + 2]);
+            keep[kept++] = t;
+        }
+#endif
+        if (prepStop == 2) return;
 
+        // THE REST, one at a time: clipped against the near plane (and a guard band
+        // only when needed), and set up
+        for (int k = 0; k < kept; k++) {
+            const int i = keep[k] * 3;
             CV poly[2][12];
             int n = 3;
-            poly[0][0] = a;  poly[0][1] = b;  poly[0][2] = c;
+            cvFrom(poly[0][0], A, base + ib[i]);  cvFrom(poly[0][1], A, base + ib[i + 1]);  cvFrom(poly[0][2], A, base + ib[i + 2]);
+            const CV &a = poly[0][0], &b = poly[0][1], &c = poly[0][2];
             int cur = 0;
             // the near plane: z >= 0 (PROJ_ZERO_POS), and w kept positive
             if (a.z < 0.0f || b.z < 0.0f || c.z < 0.0f || a.w <= 0.0f || b.w <= 0.0f || c.w <= 0.0f) {
@@ -665,8 +882,8 @@ namespace GAPI {
             // a guard band 4096 pixels past the scissor: only for faces that need it
             const float G = 4096.0f;
             bool far = false;
-            for (int k = 0; k < n && !far; k++) {
-                const CV &p = poly[cur][k];
+            for (int q = 0; q < n && !far; q++) {
+                const CV &p = poly[cur][q];
                 far = p.x < (clip.x - G) * p.w || p.x > (clip.z + G) * p.w ||
                       p.y < (clip.y - G) * p.w || p.y > (clip.w + G) * p.w;
             }
@@ -683,8 +900,8 @@ namespace GAPI {
             const CV *p = poly[cur];
             if (cur != 0 || n != 3) {
                 float area = 0.0f;
-                for (int k = 0; k < n; k++) {
-                    const CV &s = p[k], &t = p[(k + 1) % n];
+                for (int q = 0; q < n; q++) {
+                    const CV &s = p[q], &t = p[(q + 1) % n];
                     area += s.sx * t.sy - t.sx * s.sy;
                 }
                 if ((r.cull == RS_CULL_FRONT && area < 0.0f) || (r.cull == RS_CULL_BACK && area > 0.0f)) {
@@ -699,9 +916,33 @@ namespace GAPI {
                                     fabsf(p[1].qu - p[0].qu) > 1e-3f || fabsf(p[1].qv - p[0].qv) > 1e-3f ||
                                     fabsf(p[2].qu - p[0].qu) > 1e-3f || fabsf(p[2].qv - p[0].qv) > 1e-3f);
             const uint8 flat = r.colored ? vb[ib[i]].color.x : 0;
-            for (int k = 1; k + 1 < n; k++)
-                emit(wk, r, dd, p[0], p[k], p[k + 1], flat);
+            if (prepStop == 3) continue;
+            for (int q = 1; q + 1 < n; q++)
+                emit(wk, r, dd, p[0], p[q], p[q + 1], flat);
         }
+    }
+
+    // A part: its window of vertices, and triangles(); a window too wide for the
+    // scratch (vertices far apart), the part halved until it fits -- one triangle
+    // still too wide, its three vertices copied
+    void trianglePart(Worker &wk, const Rec &r, int from, int to) {
+        const Vertex *vb = r.vb ? r.vb : frameVerts + r.vOff - r.vMin;     // vb[index], as named
+        const Index  *ib = r.ib ? r.ib : frameIdx + r.iOff;
+        int lo = 65535, hi = 0;
+        for (int i = 3 * from; i < 3 * to; i++) {
+            lo = min(lo, int(ib[i]));
+            hi = max(hi, int(ib[i]));
+        }
+        if (hi - lo < kWindow) { triangles(wk, r, vb, ib, from, to, lo, hi); return; }
+        if (to - from > 1) {
+            const int mid = (from + to) / 2;
+            trianglePart(wk, r, from, mid);
+            trianglePart(wk, r, mid, to);
+            return;
+        }
+        const Vertex v3[3] = { vb[ib[3 * from]], vb[ib[3 * from + 1]], vb[ib[3 * from + 2]] };
+        static const Index i3[3] = { 0, 1, 2 };
+        triangles(wk, r, v3, i3, 0, 1, 0, 2);
     }
 
 // ---- the frame: drawn ---------------------------------------------------------------
@@ -711,26 +952,37 @@ namespace GAPI {
     int     *frameBin  = NULL;  int frameBinCap = 0;
     int     *frameBinStart = NULL;  int frameBinStartCap = 0;
 
-    // The steps' shared state: the next draw to prepare; the frame to draw
+    // The steps' shared state: the frame to draw
     struct Flush {
-        volatile int next;
         ra::Frame    frame;
         int          bands;
     };
 
-    void prepareSome(void *ctx, int part, int worker) {
-        (void)part;
-        Flush &fl = *static_cast<Flush*>(ctx);
+    // THE PREPARING STEP, in parts any thread takes
+    void trianglePass(void *ctx, int part, int worker) {
+        (void)ctx;
+        Part &p = frameTParts[part];
         Worker &wk = workers[worker];
-        // draws taken one at a time (they differ a lot in size): `part` is only a turn
-        for (;;) {
-            const int k = __atomic_fetch_add(&fl.next, 1, __ATOMIC_ACQ_REL);
-            if (k >= frameRecCount) return;
+        p.worker = worker;
+        p.first  = wk.triCount;
+        trianglePart(wk, frameRecs[p.rec], p.from, p.to);
+        p.count  = wk.triCount - p.first;
+    }
+
+    // The parts: each draw's triangles kTriPart at a time
+    void makeParts() {
+        frameTPartCount = 0;
+        for (int k = 0; k < frameRecCount; k++) {
             Rec &r = frameRecs[k];
-            r.worker = worker;
-            r.first  = wk.triCount;
-            prepare(wk, r);
-            r.count  = wk.triCount - r.first;
+            r.tFirst = frameTPartCount;
+            const int tris = r.iCount / 3;
+            for (int i = 0; i < tris; i += kTriPart) {
+                grow(frameTParts, frameTPartCap, frameTPartCount + 1);
+                Part &p = frameTParts[frameTPartCount++];
+                p.rec = k;  p.from = i;  p.to = min(tris, i + kTriPart);
+                p.worker = p.first = p.count = 0;
+            }
+            r.tCount = frameTPartCount - r.tFirst;
         }
     }
 
@@ -840,6 +1092,28 @@ namespace GAPI {
             snprintf(line, sizeof(line), "gapi: replay, one thread, %s: %d us", how[v], int(us));
             plat_log(line);
         }
+        // last (it may move the first thread's list of triangles, which the frame's
+        // commands point into): the preparing, on this thread, whole and its first steps alone
+        static const char *steps[4] = { "whole", "the vertices alone", "the vertices and the triangles' rejection", "all but the set-up" };
+        for (int stop = 0; stop < 4; stop++) {
+            prepStop = stop;
+            const int reps = 10;
+            const uint64 t0 = plat_time_us();
+            for (int r = 0; r < reps; r++) {
+                Worker &wk = workers[0];
+                const int keep = wk.triCount;
+                for (int k = 0; k < frameTPartCount; k++) {
+                    const Part &p = frameTParts[k];
+                    trianglePart(wk, frameRecs[p.rec], p.from, p.to);
+                }
+                wk.triCount = keep;
+            }
+            const uint64 us = (plat_time_us() - t0) / reps;
+            snprintf(line, sizeof(line), "gapi: replay, preparing on one thread, %s: %d us", steps[stop], int(us));
+            plat_log(line);
+        }
+        prepStop = 0;
+        workers[0].culled = workers[0].clipped = 0;
     }
 
     void flush() {
@@ -856,15 +1130,18 @@ namespace GAPI {
             workers[i].culled = workers[i].clipped = 0;
         }
 
-        // PREPARED: every thread takes draws until none is left
+        // PREPARED: the vertices, then the triangles, every thread taking parts until
+        // none is left
         Flush fl;
-        fl.next = 0;
-        plat_parallel(prepareSome, &fl, nw);
+        plat_doing("preparing", NULL);
+        makeParts();
+        plat_parallel(trianglePass, NULL, frameTPartCount);
         const uint64 t1 = plat_time_us();
+        plat_done();
 
         // the commands, stitched back in the game's order
         int tris = 0;
-        for (int i = 0; i < frameRecCount; i++) tris += frameRecs[i].count;
+        for (int i = 0; i < frameTPartCount; i++) tris += frameTParts[i].count;
         frameCmdCount = 0;
         grow(frameCmds, frameCmdCap, tris + frameItemCount);
         for (int i = 0; i < frameItemCount; i++) {
@@ -879,18 +1156,22 @@ namespace GAPI {
                 continue;
             }
             const Rec &r = frameRecs[it.rec];
-            const ra::Tri *t = workers[r.worker].tris + r.first;
-            for (int k = 0; k < r.count; k++) {
-                ra::Cmd &c = frameCmds[frameCmdCount++];
-                c.kind = ra::C_TRI;
-                c.clear_color = c.clear_depth = 0;
-                c.color = 0;
-                c.tri = t + k;
+            for (int pi = r.tFirst; pi < r.tFirst + r.tCount; pi++) {
+                const Part &p = frameTParts[pi];
+                const ra::Tri *t = workers[p.worker].tris + p.first;
+                for (int k = 0; k < p.count; k++) {
+                    ra::Cmd &c = frameCmds[frameCmdCount++];
+                    c.kind = ra::C_TRI;
+                    c.clear_color = c.clear_depth = 0;
+                    c.color = 0;
+                    c.tri = t + k;
+                }
             }
         }
 
         // DRAWN: bands of 8 rows, many more than threads, so a band of sky does not
         // leave one idle; each with its own commands
+        plat_doing("drawing the bands", NULL);
         fl.bands = (Core::height + kBandRows - 1) / kBandRows;
         binCommands(fl.bands);
         fl.frame.color  = swColor;
@@ -904,6 +1185,7 @@ namespace GAPI {
         fl.frame.bin_start = frameBinStart;
         fl.frame.band_rows = kBandRows;
         plat_parallel(drawBand, &fl, fl.bands);
+        plat_done();
         const uint64 t2 = plat_time_us();
         replay(fl);
         stats.prepareUs += t1 - t0;
@@ -996,10 +1278,9 @@ namespace GAPI {
         delete[] swScratchDepth;
         for (int i = 0; i < workerCount; i++) {
             delete[] workers[i].tris;
-            delete[] workers[i].cache;
-            delete[] workers[i].stampPos;
-            delete[] workers[i].stampAttr;
+            for (int k = 0; k < V_COUNT; k++) delete[] workers[i].sv[k];
         }
+        delete[] frameTParts;
         delete[] workers;
         delete[] frameRecs;
         delete[] frameItems;
@@ -1148,15 +1429,20 @@ namespace GAPI {
         r.m = r.m * mViewProj * mModel;
         setupLighting(r.ls);
 
-        int maxIndex = 0;
-        for (int i = 0; i < range.iCount; i++) maxIndex = max(maxIndex, int(ib[i]));
+        // the vertices it names (a room's are a run of the level's one mesh)
+        int minIndex = 65535, maxIndex = 0;
+        for (int i = 0; i < range.iCount; i++) {
+            minIndex = min(minIndex, int(ib[i]));
+            maxIndex = max(maxIndex, int(ib[i]));
+        }
         r.iCount = range.iCount;
-        r.vCount = maxIndex + 1;
+        r.vMin   = minIndex;
+        r.vCount = maxIndex - minIndex + 1;
         if (mesh->dynamic) {
             // the game rewrites a dynamic mesh between draws: this draw's part, copied
             grow(frameVerts, frameVertCap, frameVertCount + r.vCount);
             grow(frameIdx, frameIdxCap, frameIdxCount + r.iCount);
-            ra::copy(frameVerts + frameVertCount, vb, sizeof(Vertex) * r.vCount);
+            ra::copy(frameVerts + frameVertCount, vb + minIndex, sizeof(Vertex) * r.vCount);
             ra::copy(frameIdx + frameIdxCount, ib, sizeof(Index) * r.iCount);
             r.vb = NULL;
             r.ib = NULL;
@@ -1169,7 +1455,7 @@ namespace GAPI {
             r.ib = ib;
             r.vOff = r.iOff = 0;
         }
-        r.worker = r.first = r.count = 0;
+        r.tFirst = r.tCount = 0;
 
         grow(frameItems, frameItemCap, frameItemCount + 1);
         Item &it = frameItems[frameItemCount++];

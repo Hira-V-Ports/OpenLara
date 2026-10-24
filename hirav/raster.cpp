@@ -206,15 +206,22 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 			}
 			else
 				c = uint32_t(top);
-			if ((c >> 24) < 128) return;                        // the tile's hole
+			// the tile's hole: the alpha under half; blended (run_rvv()), none at all
+			const bool soft = t.blend == B_PREMULT || t.blend == B_ALPHA;
+			if (soft ? !(c >> 24) : (c >> 24) < 128) return;
+			if (soft) alpha = ((c >> 24) * (alpha + 1)) >> 8;
 		}
 	}
 	else
 		c = t.flat;
 	if (t.mode != RGBA) c = lit(t, c, to_u8(at(t.l, fx, fy))) | 0xFF000000u;
 	if (t.flags & F_FOG) c = lerp_b(t.fog, c, fog_of(at(t.f, fx, fy)));
+	const bool soft = t.mode == TILE && (t.blend == B_PREMULT || t.blend == B_ALPHA);
+	if (soft && t.blend == B_PREMULT)
+		for (int s = 0; s < 24; s += 8)
+			c = (c & ~(0xFFu << s)) | (((((c >> s) & 0xFF) * (alpha + 1)) >> 8) << s);
 	if (t.flags & F_COLOR_WRITE) *col = blend(t.blend, c, *col, alpha);
-	if (t.flags & F_DEPTH_WRITE) *dep = iw;
+	if ((t.flags & F_DEPTH_WRITE) && (!soft || alpha >= 128)) *dep = iw;
 }
 
 #if defined(__riscv_vector)
@@ -349,6 +356,10 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	const bool warp = t.flags & F_WARP, fog = t.flags & F_FOG, tint = t.flags & F_TINT, atest = t.flags & F_ALPHA_TEST;
 	const bool tile = t.mode == TILE, rgba = t.mode == RGBA, flat = t.mode == FLAT, filter = g_filter;
 	const Blend bl = t.blend;
+	// a tile drawn blended (the rooms' see-through faces: the water's surface) has
+	// its texture's alpha, filtered, for its blend, as the GL path: its edges fade.
+	// Drawn opaque (walls, leaves) the alpha is tested: half and more is drawn.
+	const bool soft = tile && (bl == B_PREMULT || bl == B_ALPHA);
 	const float fband = float(band0);
 	const Plane piw = t.iw, puw = t.uw, pvw = t.vw, pqu = t.qu, pqv = t.qv, pl = t.l, pf = t.f;
 	const Plane pr = t.r, pg = t.g, pb = t.b, pa = t.a;
@@ -379,7 +390,7 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 		const vf iw = plane(piw);
 		const vf d0 = __riscv_vle32_v_f32m2(depp + k, vl);
 		if (dtest) m = __riscv_vmand_mm_b16(m, __riscv_vmfge_vv_f32m2_b16(iw, d0, vl), vl);
-		vu c, alpha;
+		vu c, alpha, ta = lane;               // ta: a tile's texel's alpha
 		if (!flat)
 		{
 			// the texture's (u, v), in texels, and their divisors' reciprocals: the
@@ -446,8 +457,9 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 				}
 				else
 					c = __riscv_vnsrl_wx_u32m2(pt, 0, vl);
-				// the tile's hole: the (filtered) alpha under half
-				m = __riscv_vmand_mm_b16(m, __riscv_vmsgeu_vx_u32m2_b16(c, 0x80000000u, vl), vl);
+				// the tile's hole: the (filtered) alpha under half; blended, none at all
+				ta = __riscv_vsrl_vx_u32m2(c, 24, vl);
+				m = __riscv_vmand_mm_b16(m, soft ? __riscv_vmsne_vx_u32m2_b16(ta, 0, vl) : __riscv_vmsgeu_vx_u32m2_b16(ta, 128, vl), vl);
 			}
 		}
 		else
@@ -469,11 +481,18 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 				mul = __riscv_vor_vx_u32m2(__riscv_vmul_vx_u32m2(li, 0x00010101u, vl), 0x80000000u, vl);
 			c = __riscv_vor_vx_u32m2(vlit(c, mul, vl), 0xFF000000u, vl);
 			alpha = bl == B_NONE ? c : vclamp_u8(plane(pa), vl);
+			if (soft) alpha = __riscv_vsrl_vx_u32m2(__riscv_vmul_vv_u32m2(ta, __riscv_vadd_vx_u32m2(alpha, 1, vl), vl), 8, vl);
 		}
 		if (fog)
 		{
 			const vf ff = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(plane(pf), 0.0f, vl), 256.0f, vl);
 			c = vlerp_b(__riscv_vmv_v_x_u32m2(fogc, vl), c, __riscv_vsrl_vx_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(ff, vl), 1, vl), vl);
+		}
+		if (soft && bl == B_PREMULT)
+		{
+			// premultiplied: the colour x its alpha, (c x a + c) >> 8 a byte
+			const size_t vb = vl * 4;
+			c = words(__riscv_vnsrl_wx_u8m2(__riscv_vwaddu_wv_u16m4(__riscv_vwmulu_vv_u16m4(bytes(c), bytes(rep4(alpha, vl)), vb), bytes(c), vb), 8, vb));
 		}
 		if (cwrite)
 		{
@@ -481,7 +500,9 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			if (bl != B_NONE) c = vblend(bl, c, c0, alpha, vl);
 			__riscv_vse32_v_u32m2(colp + k, __riscv_vmerge_vvm_u32m2(c0, c, m, vl), vl);
 		}
-		if (dwrite) __riscv_vse32_v_f32m2(depp + k, __riscv_vmerge_vvm_f32m2(d0, iw, m, vl), vl);
+		// the depth: blended, only where half or more is the face's
+		if (dwrite) __riscv_vse32_v_f32m2(depp + k, __riscv_vmerge_vvm_f32m2(d0, iw,
+			soft ? __riscv_vmand_mm_b16(m, __riscv_vmsgeu_vx_u32m2_b16(alpha, 128, vl), vl) : m, vl), vl);
 	}
 }
 

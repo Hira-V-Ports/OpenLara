@@ -61,6 +61,11 @@ void     plat_mutex_unlock(void *m);
 // thread runs it. Returns when all are done.
 void     plat_parallel(void (*fn)(void *ctx, int part, int worker), void *ctx, int parts);
 int      plat_workers(void);
+// What this thread is doing, for the stall watch (openlara.cpp): nested, done in
+// the order begun; `what` a string that outlives it, `detail` copied (a file's
+// name) or NULL.
+void     plat_doing(const char *what, const char *detail);
+void     plat_done(void);
 
 #ifdef __cplusplus
 }
