@@ -34,11 +34,7 @@
 
 #define SND_CHANNELS_MAX    128
 #define SND_FADEOFF_DIST    (1024.0f * 8.0f)
-#ifdef _OS_HIRAV
-    #define SND_LOWPASS_FREQ    0.15f   // HIRAV: four stages at 44.1 kHz, the knee ~500 Hz (0.2: ~680)
-#else
-    #define SND_LOWPASS_FREQ    0.2f
-#endif
+#define SND_LOWPASS_FREQ    0.2f
 #define SND_MAX_VOLUME      20
 #define SND_PAN_FACTOR      0.7f
 #define SND_FACING_FACTOR   0.3f
