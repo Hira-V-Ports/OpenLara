@@ -69,7 +69,7 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
 - **The vector unit** draws the spans that are most of a frame (a tile opaque and depth-
   tested; an RGBA texture opaque or blended), 32 pixels a step: gathers for the texels and
   the lit palette, `vfrec7` and two Newton steps for 1/w. The kernel saves a thread's vector
-  state since this port (`system/context.S`).
+  state since this port (`system/core/context.S`).
 - **The blob shadows** and **the inventory over the blurred, grayed game** (the GL path's;
   the FFP had neither): `level.h` and `inventory.h`, marked `HIRAV:`.
 
