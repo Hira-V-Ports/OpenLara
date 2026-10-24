@@ -1747,7 +1747,9 @@ struct Inventory {
             m.identity();
             Core::setViewProj(m, m);
             Core::mModel.identity();
+            #ifndef _OS_HIRAV // HIRAV: the PSP's GPU reads the 16-bit coordinates normalised; ours, as GL, as they are
             Core::mModel.scale(vec3(1.0f / 32767.0f));
+            #endif
         #endif
 
         short o_frame = 32767;

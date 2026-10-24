@@ -54,6 +54,9 @@ void    *plat_mutex_new(void);          // a recursive mutex
 void     plat_mutex_free(void *m);
 void     plat_mutex_lock(void *m);
 void     plat_mutex_unlock(void *m);
+// fn(ctx, part) for every part in [0, parts), on the frontend's threads and this
+// one at once, each part once; returns when all are done.
+void     plat_parallel(void (*fn)(void *ctx, int part), void *ctx, int parts);
 
 #ifdef __cplusplus
 }

@@ -801,7 +801,9 @@ namespace Core {
     } stats;
 }
 
-#ifdef _GAPI_SW
+#if defined(_OS_HIRAV)
+    #include "gapi_hv.h"     // HIRAV: our own back end in place of gapi/sw.h (hirav/gapi_hv.h)
+#elif defined(_GAPI_SW)
     #include "gapi/sw.h"
 #elif _GAPI_GL
     #include "gapi/gl.h"

@@ -37,6 +37,10 @@
 // (WM_MAGNIFY -- the GPU draws each pixel N x N), so only the game's own pixels
 // are ever copied.
 //
+// THE DRAWING is the rasterizer's (hirav/raster.cpp), in bands of rows: this
+// thread and two more take bands until none is left (plat_parallel), so a frame
+// is drawn on three harts at once.
+//
 // THE SOUND: the game mixes at 44.1 kHz; an audio thread asks it for what
 // keeps the ring a few display frames ahead and stretches that to the
 // machine's 48 kHz (linear, a phase carried from one block to the next).
@@ -49,7 +53,7 @@
 
 using namespace u;
 
-HIRAV_THREADS(1, 65536);                   // the audio thread (kAudioStack)
+HIRAV_THREADS(3, 65536);                   // the audio thread (kAudioStack), the drawing's two (kWorkerStack)
 HIRAV_STACK(1048576);
 // The game's level (geometry, the 8-bit texture tiles, the sounds), its
 // models and animations, the picture, the music's decoder.
@@ -141,6 +145,12 @@ void layout()
 //  Keys: by position (the USB usage) to the game's
 // ---------------------------------------------------------------------------
 bool g_down[256] = {};
+// A key let go before the game has stepped once since it went down -- a tap shorter
+// than a frame, or two events in one batch -- is let go after that step instead:
+// the game reads keys as edges once a step, and would never see it pressed.
+u32 g_fresh_down[256] = {};               // the step a key went down in (g_steps), +1
+u32 g_steps = 0;                          // ol_update calls that stepped the game
+int g_pending_up[32]; u32 g_pending = 0;
 
 int game_key(u32 code)
 {
@@ -182,7 +192,16 @@ void key(const usys::WmEvent &e)
     const u32 code = usys::key_usage(e.a);
     if (code < 256) g_down[code] = down;
     const int k = game_key(code);
-    if (k != OL_KEY_NONE) ol_key(k, down);
+    if (k == OL_KEY_NONE) return;
+    if (down)
+    {
+        if (code < 256) g_fresh_down[code] = g_steps + 1;
+        ol_key(k, 1);
+    }
+    else if (code < 256 && g_fresh_down[code] == g_steps + 1 && g_pending < 32)
+        g_pending_up[g_pending++] = k;    // not seen down yet: up after the next step
+    else
+        ol_key(k, 0);
 }
 
 void release_all()
@@ -515,6 +534,58 @@ void plat_mutex_unlock(void *p)
     m->m.unlock();
 }
 
+// ---------------------------------------------------------------------------
+//  The drawing's threads (plat_parallel)
+// ---------------------------------------------------------------------------
+// A job is fn(ctx, part) for parts [0, parts); every thread, this one too, takes
+// the next part until none is left. The helpers sleep on `g_job` (a futex) between
+// jobs; the caller sleeps on `g_left` until the last part is done. A helper that
+// wakes late finds the parts taken and goes back to sleep.
+constexpr u32 kWorkers = 2, kWorkerStack = 65536;
+void (*volatile g_fn)(void *, int) = nullptr;
+void *volatile g_ctx = nullptr;
+volatile u32 g_parts = 0, g_next = 0, g_left = 0, g_job = 0;
+u32 g_workers = 0;
+
+void take_parts()
+{
+    for (;;)
+    {
+        const u32 p = __atomic_fetch_add(&g_next, 1, __ATOMIC_ACQ_REL);
+        if (p >= g_parts) return;
+        g_fn(g_ctx, int(p));
+        if (__atomic_sub_fetch(&g_left, 1, __ATOMIC_ACQ_REL) == 0) usys::futex_wake(&g_left, 1);
+    }
+}
+
+void worker(u32)
+{
+    u32 seen = 0;
+    for (;;)
+    {
+        u32 j;
+        while ((j = __atomic_load_n(&g_job, __ATOMIC_ACQUIRE)) == seen) usys::futex_wait(&g_job, seen);
+        seen = j;
+        take_parts();
+    }
+}
+
+void plat_parallel(void (*fn)(void *ctx, int part), void *ctx, int parts)
+{
+    if (parts <= 0) return;
+    if (!g_workers) { for (int p = 0; p < parts; ++p) fn(ctx, p); return; }
+    g_fn = fn;
+    g_ctx = ctx;
+    g_parts = u32(parts);
+    __atomic_store_n(&g_left, u32(parts), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_next, 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_job, 1, __ATOMIC_ACQ_REL);
+    usys::futex_wake(&g_job, kWorkers);
+    take_parts();
+    u32 left;
+    while ((left = __atomic_load_n(&g_left, __ATOMIC_ACQUIRE)) != 0) usys::futex_wait(&g_left, left);
+}
+
 }  // extern "C"
 
 int umain(const Args &args)
@@ -558,6 +629,10 @@ int umain(const Args &args)
     memset(g_picture, 0, g_gw * g_gh * 4);
     if (!open_window()) return 1;
 
+    for (u32 i = 0; i < kWorkers; ++i)
+        if (thread_spawn(worker, i, kWorkerStack) >= 0) ++g_workers;
+    if (g_workers < kWorkers) Line().s("openlara: ").d(g_workers).s(" drawing threads, not ").d(kWorkers).out();
+
     g_started = clock();
     if (ol_init(data, save, int(g_gw), int(g_gh), level[0] ? level : nullptr) != 0)
     {
@@ -572,6 +647,13 @@ int umain(const Args &args)
         events(false);
         const Clock t0 = clock();
         const bool fresh = ol_update() != 0;
+        if (fresh)
+        {
+            // a step the game took: the keys it has now seen down may go up
+            ++g_steps;
+            for (u32 i = 0; i < g_pending; ++i) ol_key(g_pending_up[i], 0);
+            g_pending = 0;
+        }
         const Clock t1 = clock();
         const u32 upd = us_between(t0, t1);
         if (!fresh) { yield(); continue; }

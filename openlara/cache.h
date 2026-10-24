@@ -194,6 +194,10 @@ struct ShaderCache {
 
     void bind(Core::Pass pass, Shader::Type type, int fx) {
         Core::pass = pass;
+    #ifdef _OS_HIRAV
+        GAPI::shaderPass = pass;    // HIRAV: what the draws that follow are (hirav/gapi_hv.h)
+        GAPI::shaderType = type;
+    #endif
 
         Shader *shader = getShader(pass, type, fx);
         if (shader) {

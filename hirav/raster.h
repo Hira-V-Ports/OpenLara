@@ -1,0 +1,96 @@
+#ifndef HIRAV_OL_RASTER_H
+#define HIRAV_OL_RASTER_H
+// raster.h -- OpenLara's picture on Hira-V: what the front end (hirav/gapi_hv.h, the
+// game's GAPI) hands the rasterizer (hirav/raster.cpp), and how (Hira-V; not part
+// of OpenLara).
+//
+// A FRAME is a list of commands, built as the game draws: triangles, already
+// transformed, lit, clipped and set up (their attributes as planes over the
+// screen), and clears, in the game's order. At the end of the frame the list is
+// drawn by several threads at once, each into BANDS of rows of its own -- every
+// band walks the whole list in order, so the picture is exactly the one a single
+// thread would draw, and no two threads ever touch one pixel or one depth.
+//
+// THE PIXEL PIPELINE, per triangle (Tri::mode):
+//   TILE     a texel of an 8-bit tile (the level's textures, 256 x 256), index 0
+//            transparent; through the triangle's palette (RGBA8888, the room's:
+//            normal or underwater), times the light
+//   FLAT     one palette index for the whole triangle (the level's untextured
+//            faces), times the light
+//   RGBA     a texel of an RGBA8888 texture (the title's picture, the video's
+//            frames), times the vertex colour; alpha tested when asked
+// then the depth test (1/w, nearer is larger, 0 is "nothing drawn"), the blend,
+// and the writes. Texture coordinates are perspective-correct: u/w and v/w are
+// planes, divided by the 1/w plane at every pixel.
+//
+// THE LIGHT is the game's own FFP model (the old software renderer's, gapi/sw.h):
+// a vertex's intensity 0..255 -- its static light times the ambient, plus the
+// dynamic lights, faded with distance -- interpolated over the face, and turned
+// into a multiplier by Frame::shade, which the front end builds from the level's
+// own 32-level shading table: the original game's brightness curve, without its
+// 32 steps.
+#include <stdint.h>
+
+namespace ra {
+
+enum Mode : uint8_t { TILE = 0, FLAT = 1, RGBA = 2 };
+enum Blend : uint8_t { B_NONE = 0, B_ALPHA, B_ADD, B_MULT, B_PREMULT };
+enum Flags : uint8_t {
+	F_DEPTH_TEST  = 1,
+	F_DEPTH_WRITE = 2,
+	F_ALPHA_TEST  = 4,
+	F_COLOR_WRITE = 8,
+	F_WARP        = 16,       // the texture is warped (qu, qv): u = (u/w) / (qu/w)
+};
+
+// A plane over the screen: value(x, y) = a + bx * x + by * y, at pixel centres
+// (x + 0.5, y + 0.5) folded into a.
+struct Plane { float a, bx, by; };
+
+struct Tri {
+	// the edges, for finding a row's span: the three vertices on the screen
+	float x[3], y[3];
+	int16_t y0, y1;              // the rows it covers: [y0, y1)
+	int16_t cx0, cy0, cx1, cy1;  // the scissor: [cx0, cx1) x [cy0, cy1)
+	Mode  mode;
+	Blend blend;
+	uint8_t flags;
+	uint8_t flat;                // FLAT: the palette index
+	Plane iw;                    // 1/w
+	Plane uw, vw;                // u/w, v/w (texels: TILE in 0..256, RGBA in 0..tw/th); warped: u qu/w, v qv/w
+	Plane qu, qv;                // F_WARP: qu/w, qv/w, the texture's own divisors
+	Plane l;                     // TILE, FLAT: the light, 0..255 (screen-linear)
+	Plane r, g, b, a;            // RGBA: the vertex colour, 0..255 (screen-linear); the alpha for every mode
+	const void *tex;             // TILE: 64 KiB of indices; RGBA: tw x th of RGBA8888
+	const uint32_t *pal;         // TILE, FLAT: 256 RGBA8888
+	const uint16_t *shade;       // TILE, FLAT: the light 0..255 to a multiplier, 8.8 (256 = 1.0)
+	uint16_t tw, th;             // RGBA: the texture's size (powers of two are not assumed)
+};
+
+enum CmdKind : uint8_t { C_TRI = 0, C_CLEAR };
+
+struct Cmd {
+	CmdKind kind;
+	uint8_t clear_color, clear_depth;
+	uint32_t color;              // C_CLEAR: the colour, RGBA8888
+	uint32_t tri;                // C_TRI: its index in Frame::tris
+};
+
+struct Frame {
+	uint32_t *color;             // width x height, RGBA8888, `width` pixels a row
+	float    *depth;             // width x height, 1/w (0: far)
+	int width, height;
+	const Cmd *cmds;  int ncmds;
+	const Tri *tris;
+	int band_rows;               // rows a band
+};
+
+// Draw rows [y0, y1) of the frame: every command, in order, clipped to them.
+void draw_band(const Frame &f, int y0, int y1);
+
+// For the self-test: one row of a TILE triangle by the scalar span or the vector one.
+void check_span(const Frame &f, const Tri &t, int y, int x0, int x1, bool vector);
+
+}  // namespace ra
+
+#endif

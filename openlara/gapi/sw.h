@@ -21,10 +21,6 @@
         #define COLOR_FMT_555
         #define CONV_COLOR(r,g,b) (((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3))
     #endif
-#elif defined(_OS_HIRAV)
-    // HIRAV: the canvas's RGBA8888, R in the low byte, A (opaque) in the high one
-    #define COLOR_FMT_888
-    #define CONV_COLOR(r,g,b) (0xFF000000u | (uint32(b) << 16) | (uint32(g) << 8) | uint32(r))
 #else 
     #define COLOR_FMT_888
     #define CONV_COLOR(r,g,b) ((r << 16) | (g << 8) | b)
