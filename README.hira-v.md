@@ -158,7 +158,11 @@ game window's **filter** (`wm_filter`, docs/GUI.md), done by the GPU as it draws
 the curve, then one colour matrix (`apply_filter`: M = tint x contrast x saturation, the
 contrast's pivot and the brightness in the bias). With the window open its event loop
 (`ui::Window::pump`) takes the events and hands the game window's back (`game_event`).
-F12 again, or its close box, closes it; the settings are not saved.
+F12 again, or its close box, closes it. app.cfg's `picture.*` (gamma, contrast,
+brightness, warmth, saturation) are the starting values and what Reset goes back to; the
+sliders as they were last are kept in state.cfg (when one is let go, at Reset, as the window
+closes and as the game quits), with the window's place and whether it was open -- the game
+starts with that filter, and the window open again if it was.
 
 ## Changes to upstream
 
@@ -186,7 +190,7 @@ under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--second
 report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
 (960x540, which holds 60 frames a second with room to spare; any shape: 928x696 is the
 largest 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`, `lighting.gamma`,
-`caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, and for measuring `threads`,
+`caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, `picture.*`, and for measuring `threads`,
 `vector`, `bench`, `water_test` (every room and the view as if under water),
 `replay = N` (frame N redrawn on one thread, whole and in parts: the game stops for it) and
 `dump = N` (frame N's draws, a line each). Every five

@@ -51,6 +51,7 @@
 #include "magnify.hpp"
 #include "umutex.hpp"
 #include "ui/fit.hpp"
+#include "ui/state.hpp"                 // the Picture window's place, kept in state.cfg
 #include "plat.h"
 #include "lib/ui.hpp"                   // the Picture window (F12): ui.lib, linked at load
 #include <riscv_vector.h>
@@ -192,16 +193,19 @@ int game_key(u32 code)
 // ---------------------------------------------------------------------------
 //  THE PICTURE WINDOW (F12): sliders for the game window's FILTER -- the window
 //  manager's, done by the GPU as it draws the window (usys::WmFilter: a curve, then
-//  a colour matrix); the game draws exactly as before
+//  a colour matrix); the game draws exactly as before. KEPT: app.cfg's picture.* are
+//  the starting values and what Reset goes back to; state.cfg's the sliders as they
+//  were last (and picture.x, .y, .open: the window, open again as the game starts)
 // ---------------------------------------------------------------------------
 void game_event(const usys::WmEvent &e);
-struct Setting { const char *name; i32 lo, hi, def, val; };
+void picture_save(bool place = true);
+struct Setting { const char *name, *key; i32 lo, hi, def, val; };
 Setting g_set[] = {
-    { "Gamma",         0, 100,   0,   0 },     // the curve's strength, %
-    { "Contrast",      0, 200, 100, 100 },     // %, about mid-grey
-    { "Brightness", -100, 100,   0,   0 },     // +-64 levels
-    { "Warmth",     -100, 100,   0,   0 },     // red up and blue down (or the other way), +-15%
-    { "Saturation",    0, 200, 100, 100 },     // %, by Rec. 601 luma
+    { "Gamma",      "picture.gamma",         0, 100,   0,   0 },     // the curve's strength, %
+    { "Contrast",   "picture.contrast",      0, 200, 100, 100 },     // %, about mid-grey
+    { "Brightness", "picture.brightness", -100, 100,   0,   0 },     // +-64 levels
+    { "Warmth",     "picture.warmth",     -100, 100,   0,   0 },     // red up and blue down (or the other way), +-15%
+    { "Saturation", "picture.saturation",    0, 200, 100, 100 },     // %, by Rec. 601 luma
 };
 constexpr i32 kSettings = 5;
 
@@ -252,6 +256,7 @@ struct SliderBar : ui::Canvas {
     }
     bool on_mouse(const ui::Mouse &m) override
     {
+        if (m.kind == ui::MouseKind::Up) { picture_save(); return true; }     // let go: kept
         if (m.kind == ui::MouseKind::Leave || !(m.buttons & 1u)) return m.kind == ui::MouseKind::Down;
         Setting &st = g_set[idx];
         const i32 v = clampi(st.lo + rnd(float(m.x - 4) * float(st.hi - st.lo) / float(width() - 8)), st.lo, st.hi);
@@ -269,12 +274,14 @@ struct Picture final : ui::Window::EventHook, ui::Button::Listener {
     {
         for (i32 i = 0; i < kSettings; ++i) { g_set[i].val = g_set[i].def; bars[i]->redraw(); }
         apply_filter();
+        picture_save();
     }
     bool open()
     {
         constexpr i32 W = 330, kRow = 26;
         const i32 H = kSettings * kRow + 46;
-        if (!win.open("Picture", -1, -1, W, H, ui::Theme::kPane)) return false;
+        const ui::Rect at = ui::restore_place(*g_state, "picture", ui::Rect{-1, -1, W, H});   // state.cfg, else placed for it
+        if (!win.open("Picture", at.x, at.y, W, H, ui::Theme::kPane)) return false;
         root = new ui::Panel();
         root->set_frame(ui::Rect{0, 0, W, H});
         for (i32 i = 0; i < kSettings; ++i) {
@@ -299,15 +306,61 @@ struct Picture final : ui::Window::EventHook, ui::Button::Listener {
 };
 Picture *g_picture = nullptr;
 
+// The sliders and the window's place into state.cfg (picture.open: whether it is open)
+void picture_save(bool place)
+{
+    if (!g_state) return;
+    for (i32 i = 0; i < kSettings; ++i) g_state->set(g_set[i].key, g_set[i].val);
+    g_state->set("picture.open", g_picture ? 1 : 0);
+    if (g_picture && place) ui::save_place(*g_state, "picture", g_picture->win);
+    g_state->save();
+}
+
+// A slider's value from a file: an integer, kept to its range; false if the file has none
+template <class F> bool picture_value(const F &file, const Setting &st, i32 &v)
+{
+    char t[16] = {};
+    if (!file.get(st.key, t, sizeof t)) return false;
+    const char *c = t;
+    const bool neg = *c == '-';
+    if (neg || *c == '+') ++c;
+    if (*c < '0' || *c > '9') return false;
+    i32 n = 0;
+    for (; *c >= '0' && *c <= '9'; ++c) n = n * 10 + (*c - '0');
+    v = clampi(neg ? -n : n, st.lo, st.hi);
+    return true;
+}
+
+// As the game starts: the defaults from app.cfg, the sliders as they were from state.cfg (else
+// the defaults), the filter set, and the window open if it was
+void picture_toggle();
+void picture_load()
+{
+    for (i32 i = 0; i < kSettings; ++i) {
+        Setting &st = g_set[i];
+        picture_value(g_config, st, st.def);
+        st.val = st.def;
+        if (g_state) picture_value(*g_state, st, st.val);
+    }
+    apply_filter();
+    i32 open = 0;
+    if (g_state && g_state->get("picture.open", open) && open) picture_toggle();
+}
+
 void picture_toggle()
 {
     if (g_picture) {
-        u::wm_destroy(g_picture->win.id());
+        Picture *p = g_picture;
+        g_picture = nullptr;
+        if (g_state) ui::save_place(*g_state, "picture", p->win);
+        picture_save();                        // closed: where it was, and that it is not open
+        u::wm_destroy(p->win.id());
         g_picture = nullptr;                   // (its widgets go with the process: a few hundred bytes)
         return;
     }
     g_picture = new Picture();
-    if (!g_picture->open()) { delete g_picture; g_picture = nullptr; }
+    if (!g_picture->open()) { delete g_picture; g_picture = nullptr; return; }
+    picture_save(false);                       // open: so it opens again next time (where: not placed yet)
 }
 
 void key(const usys::WmEvent &e)
@@ -480,7 +533,7 @@ void close_all()
         {
             g_state->set("main.x", geo.x);
             g_state->set("main.y", geo.y);
-            g_state->save();
+            picture_save();                    // the sliders, and the Picture window's place (it stays open next time)
         }
         wm_destroy(g_win);
         g_win = -1;
@@ -1020,6 +1073,7 @@ int umain(const Args &args)
         return 1;
     }
     g_game_up = true;
+    picture_load();                            // the filter as it was left, its window if it was open
     sound_open();
     const bool watching = thread_spawn(watch_thread, 0, 65536) >= 0;
 
