@@ -765,10 +765,10 @@ namespace GAPI {
             put(CV_SX, __riscv_vfmul_vv_f32m2(cx, iw, vl));
             put(CV_SY, __riscv_vfmul_vv_f32m2(cy, iw, vl));
             // seen from above, what is under water swims: its texture as far as its depth
-            // below the surface says (none at it: no seam at the waterline), 1.5 texels
+            // below the surface says (none at it: no seam at the waterline), 1.125 texels
             // 256 units down and below
             if (r.swim)
-                put(CV_WW, __riscv_vfmul_vf_f32m2(vclamp(__riscv_vfmul_vf_f32m2(__riscv_vfsub_vf_f32m2(wy, ls.waterY, vl), 1.0f / 256.0f, vl), 0.0f, 1.0f, vl), 1.5f, vl));
+                put(CV_WW, __riscv_vfmul_vf_f32m2(vclamp(__riscv_vfmul_vf_f32m2(__riscv_vfsub_vf_f32m2(wy, ls.waterY, vl), 1.0f / 256.0f, vl), 0.0f, 1.0f, vl), 1.125f, vl));
             // the texture coordinates and their warp
             const VF tx = s16(pt), ty = s16(pt + 2), tz = s16(pt + 4), tw = s16(pt + 6);
             put(CV_U, rgba ? __riscv_vfmul_vf_f32m2(tx, tus, vl) : __riscv_vfadd_vf_f32m2(tx, 0.5f, vl));
@@ -1250,7 +1250,7 @@ namespace GAPI {
         // the caustics for this frame, when anything is under water
         if (frameUnderwater && fxCausticsPixel) ra::make_caustics(swCaustic, Core::params.x * 1.6f);
         if (frameSway) {
-            const float A = 2.625f * float(Core::width) / 640.0f, t = Core::params.x;
+            const float A = 1.97f * float(Core::width) / 640.0f, t = Core::params.x;
             for (int y = 0; y < Core::height; y++) {
                 const float v = A * sinf(float(y) * 0.035f + t * 3.3f);
                 swSway[y] = int16(v < 0.0f ? -int(-v + 0.5f) : int(v + 0.5f));
