@@ -62,6 +62,17 @@ inline uint32_t modulate(uint32_t c, uint32_t r, uint32_t g, uint32_t b, uint32_
 	return (ca << 24) | (cb << 16) | (cg << 8) | cr;
 }
 
+// c mixed toward the fog: c x f + fog x (256 - f), >> 8, f in 0..256
+inline uint32_t fogged(uint32_t c, uint32_t fog, uint32_t f)
+{
+	const uint32_t g = 256 - f;
+	uint32_t o = c & 0xFF000000u;
+	for (int s = 0; s < 24; s += 8)
+		o |= ((((c >> s) & 0xFF) * f + ((fog >> s) & 0xFF) * g) >> 8) << s;
+	return o;
+}
+inline uint32_t fog_of(float f) { return f <= 0.0f ? 0u : f >= 256.0f ? 256u : uint32_t(f); }
+
 // src over dst by the blend; `a` the source's alpha, 0..255
 inline uint32_t blend(Blend mode, uint32_t src, uint32_t dst, uint32_t a)
 {
@@ -128,6 +139,7 @@ void span_any(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x1)
 				if (atest && (c >> 24) < 128) continue;
 			}
 		}
+		if (t.flags & F_FOG) c = fogged(c, t.fog, fog_of(at(t.f, fx, fy)));
 		if (cwrite) col[x] = blend(t.blend, c, col[x], t.mode == RGBA ? c >> 24 : alpha);
 		if (dwrite) dep[x] = iw;
 	}
@@ -177,8 +189,9 @@ void span_tile_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x
 	const uint8_t *tile = static_cast<const uint8_t *>(t.tex);
 	const bool flat = t.mode == FLAT;
 	float iw0 = at(t.iw, fx0, fy), uw0 = at(t.uw, fx0, fy), vw0 = at(t.vw, fx0, fy), l0 = at(t.l, fx0, fy);
-	const bool warp = t.flags & F_WARP;
+	const bool warp = t.flags & F_WARP, fog = t.flags & F_FOG;
 	float qu0 = warp ? at(t.qu, fx0, fy) : 0.0f, qv0 = warp ? at(t.qv, fx0, fy) : 0.0f;
+	float f0 = fog ? at(t.f, fx0, fy) : 0.0f;
 	const size_t vlmax = __riscv_vsetvlmax_e32m2();
 	const vuint32m2_t id = __riscv_vid_v_u32m2(vlmax);
 	const vfloat32m2_t lane = __riscv_vfcvt_f_xu_v_f32m2(id, vlmax);
@@ -213,13 +226,28 @@ void span_tile_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x
 		lv = __riscv_vminu_vx_u32m2(lv, kLevels - 1, vl);
 		// the colour: one gather from the lit palette, at (level << 8 | index) * 4
 		const vuint32m2_t at4 = __riscv_vsll_vx_u32m2(__riscv_vor_vv_u32m2(__riscv_vsll_vx_u32m2(lv, 8, vl), idx, vl), 2, vl);
-		const vuint32m2_t c = __riscv_vluxei32_v_u32m2_m(m, t.lit, at4, vl);
+		vuint32m2_t c = __riscv_vluxei32_v_u32m2_m(m, t.lit, at4, vl);
+		if (fog)
+		{
+			// c x f + fog x (256 - f), >> 8, a channel at a time
+			const vfloat32m2_t ff = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(f0, t.f.bx, lane, vl), 0.0f, vl), 256.0f, vl);
+			const vuint32m2_t fi = __riscv_vfcvt_rtz_xu_f_v_u32m2(ff, vl), gi = __riscv_vrsub_vx_u32m2(fi, 256, vl);
+			vuint32m2_t o = __riscv_vmv_v_x_u32m2(0xFF000000u, vl);
+			for (int sh = 0; sh < 24; sh += 8)
+			{
+				const vuint32m2_t ch = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(c, size_t(sh), vl), 0xFF, vl);
+				const vuint32m2_t mixd = __riscv_vmacc_vv_u32m2(__riscv_vmul_vx_u32m2(gi, (t.fog >> sh) & 0xFF, vl), ch, fi, vl);
+				o = __riscv_vor_vv_u32m2(o, __riscv_vsll_vx_u32m2(__riscv_vsrl_vx_u32m2(mixd, 8, vl), size_t(sh), vl), vl);
+			}
+			c = o;
+		}
 		__riscv_vse32_v_u32m2_m(m, col + x, c, vl);
 		__riscv_vse32_v_f32m2_m(m, dep + x, iw, vl);
 		x += int(vl);
 		const float s = float(vl);
 		iw0 += t.iw.bx * s;  uw0 += t.uw.bx * s;  vw0 += t.vw.bx * s;  l0 += t.l.bx * s;
 		if (warp) { qu0 += t.qu.bx * s;  qv0 += t.qv.bx * s; }
+		if (fog) f0 += t.f.bx * s;
 	}
 }
 

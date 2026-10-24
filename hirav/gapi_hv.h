@@ -8,10 +8,9 @@
 // software renderer's path) -- 8-bit texture tiles, render states, a model matrix
 // and up to four lights per draw. Each draw (DIP) is done here up to the pixels:
 //
-//   every vertex   transformed by viewport x view-projection x model, and lit by
-//                  the FFP model gapi/sw.h used -- the vertex's static light times
-//                  the ambient, plus each dynamic light's lambert and falloff, faded
-//                  to black past SW_FOG_START (Tomb Raider's depth cue)
+//   every vertex   transformed by viewport x view-projection x model, and lit as
+//                  the game's GL shaders light it (shade(): the diffuse, the room's
+//                  or model's light, four lights, the fog)
 //   every face     clipped against the near plane (and a guard band, only when a
 //                  vertex is far outside the screen), culled by its winding, and
 //                  set up as planes (raster.h) -- 1/w, u/w, v/w perspective-correct,
@@ -24,9 +23,8 @@
 // What the old renderer could not draw and this does: RGBA textures (the title's
 // picture, the video's frames, the black and white textures), depth, alpha and
 // blending, faces that cross the near plane (they were dropped whole), the
-// trapezoid warp of room quads (the GL path's projective texCoord.zw), and the
-// light without the shading table's 32 steps (Frame::shade, from the level's own
-// table: initPalette).
+// trapezoid warp of room quads (the GL path's projective texCoord.zw), the GL
+// path's light and fog, and without the shading table's 32 steps.
 #include "core.h"
 #include "raster.h"
 #include "plat.h"
@@ -38,8 +36,6 @@
 #define COLOR_FMT_888
 #define CONV_COLOR(r,g,b) (0xFF000000u | (uint32(b) << 16) | (uint32(g) << 8) | uint32(r))
 
-#define SW_MAX_DIST  (20.0f * 1024.0f)
-#define SW_FOG_START (12.0f * 1024.0f)
 
 namespace GAPI {
 
@@ -64,14 +60,6 @@ namespace GAPI {
     // swLit[palette][shaded], each ra::kLevels x 256, built by initPalette.
     uint32  *swLit[3][2];
 
-    uint8 ambient;
-    int32 lightsCount;
-
-    struct LightSW {
-        float intensity;
-        vec3  pos;
-        float radius;
-    } lights[MAX_LIGHTS], lightsRel[MAX_LIGHTS];
 
 // Shader: the FFP has none
     struct Shader {
@@ -180,6 +168,7 @@ namespace GAPI {
     short4  swClipRect;                   // the scissor: x0, y0, x1, y1, rows from the top
     short4  swViewport;                   // x, y, w, h, GL's: y from the bottom
     uint32  clearColor = 0xFF000000u;
+    vec4    swFog = vec4(0.0f);           // setFog's: rgb the colour, w the density
     bool    rotate90 = false;             // the 3DS's; named by shared code
 
 // ---- the frame's list -------------------------------------------------------------
@@ -402,23 +391,9 @@ namespace GAPI {
     void setCullMode(int rsMask)    { cullMode   = rsMask; }
     void setBlendMode(int rsMask)   { blendMode  = rsMask; }
     void setViewProj(const mat4 &mView, const mat4 &mProj) {}
-    void setFog(const vec4 &params) {}
+    void setFog(const vec4 &params) { swFog = params; }
 
-    void updateLights(vec4 *lightPos, vec4 *lightColor, int count) {
-        ambient = clamp(int32(active.material.y * 255), 0, 255);
-
-        lightsCount = 0;
-        for (int i = 0; i < count; i++) {
-            if (lightColor[i].w >= 1.0f) {
-                continue;
-            }
-            LightSW &light = lights[lightsCount++];
-            vec4 &c = lightColor[i];
-            light.intensity = ((c.x + c.y + c.z) / 3.0f) * 255.0f;
-            light.pos    = lightPos[i].xyz();
-            light.radius = lightColor[i].w;
-        }
-    }
+    void updateLights(vec4 *lightPos, vec4 *lightColor, int count) {}     // read at each draw: setupLighting
 
 // ---- a draw -----------------------------------------------------------------------
     // A vertex in clip space (viewport applied: x/w, y/w are pixels), with what is
@@ -427,7 +402,8 @@ namespace GAPI {
     struct CV {
         float x, y, z, w;
         float u, v, qu, qv;       // texels (TILE) or texture units (RGBA); qu, qv: the warp (1: none)
-        float l;                  // 0..255
+        float l;                  // the light, 0..255 (128 = 1.0)
+        float f;                  // the fog factor, 0..1 (1: none)
         float r, g, b, a;         // 0..255
     };
 
@@ -453,35 +429,96 @@ namespace GAPI {
         return m;
     }
 
-    float lighting(const Vertex &vertex, float depth) {
-        float l = float((vertex.light.x * ambient) >> 8);
-        if (lightsCount) {
-            vec3 coord  = vec3(float(vertex.coord.x), float(vertex.coord.y), float(vertex.coord.z));
-            vec3 normal = vec3(float(vertex.normal.x), float(vertex.normal.y), float(vertex.normal.z));
-            const float nl = normal.length();
-            if (nl > 0.0f) {
-                normal = normal * (1.0f / nl);
-                for (int i = 0; i < lightsCount; i++) {
-                    const LightSW &light = lightsRel[i];
-                    vec3 dir = (light.pos - coord) * light.radius;
-                    float att = dir.length2();
-                    if (att <= 0.0f || att >= 1.0f) continue;
-                    float lum = normal.dot(dir) / sqrtf(att);
-                    if (lum > 0.0f) l += lum * (1.0f - att) * light.intensity;
-                }
-            }
+    // THE LIGHT, as the game's GL shaders compute it (shaders/compose.glsl, without
+    // shadows), per vertex: a brightness b -- the texture times b -- and a fog factor.
+    //   diffuse  the vertex colour x material.x x 2 (a FLASH adds material.w)
+    //   light    ENTITY: the ambient (material.y) and all four lights
+    //            ROOM:   the vertex's own light and lights 1..3
+    //            SPRITE: the vertex's light x the ambient, and lights 1..3 toward the eye
+    //            a light: its colour x max(0, n.l) x max(0, 1 - |l|^2), l = (pos - p) x radius
+    //   fog      f = exp(-distance x density), the picture mixed toward the fog colour
+    // b is carried as the light value 0..255, 128 = 1.0 (the lit palettes are linear:
+    // a level's multiplier is its light / 128). Black fog -- most levels -- is folded
+    // into b; a coloured one (mist, sand, the water's) is mixed per pixel (ra::F_FOG).
+    struct LightSetup {
+        int   type;
+        float matX, matY, matW;
+        vec3  pos[MAX_LIGHTS];
+        float radius[MAX_LIGHTS], intensity[MAX_LIGHTS];
+        vec3  view;                       // the eye, in the model's space
+        float fogDensity;
+        bool  fogBlack;
+        uint32 fogColor;
+    } ls;
+
+    // The draw's lights and eye in the model's space: the vertices need no transform
+    // to be lit (the model matrix is rigid: a basis, as the GL path's)
+    void setupLighting() {
+        mat4 inv = mModel.inverseOrtho();
+        for (int i = 0; i < MAX_LIGHTS; i++) {
+            ls.pos[i]       = inv * Core::lightPos[i].xyz();
+            ls.radius[i]    = Core::lightColor[i].w;
+            ls.intensity[i] = (Core::lightColor[i].x + Core::lightColor[i].y + Core::lightColor[i].z) * (1.0f / 3.0f);
         }
-        depth -= SW_FOG_START;
-        if (depth > 0.0f)
-            l *= clamp(1.0f - depth / (SW_MAX_DIST - SW_FOG_START), 0.0f, 1.0f);
-        return min(255.0f, l);
+        ls.view       = inv * Core::viewPos.xyz();
+        ls.type       = shaderType;
+        ls.matX       = active.material.x;
+        ls.matY       = active.material.y;
+        ls.matW       = active.material.w;
+        ls.fogDensity = swFog.w;
+        ls.fogBlack   = swFog.x < 1.0f / 255.0f && swFog.y < 1.0f / 255.0f && swFog.z < 1.0f / 255.0f;
+        ls.fogColor   = CONV_COLOR(uint32(clamp(swFog.x * 255.0f, 0.0f, 255.0f)), uint32(clamp(swFog.y * 255.0f, 0.0f, 255.0f)),
+                                   uint32(clamp(swFog.z * 255.0f, 0.0f, 255.0f)));
     }
 
-    void transformLights() {
-        memcpy(lightsRel, lights, sizeof(LightSW) * lightsCount);
-        mat4 mModelInv = mModel.inverseOrtho();
-        for (int i = 0; i < lightsCount; i++)
-            lightsRel[i].pos = mModelInv * lights[i].pos;
+    inline float lightTerm(int i, const vec3 &p, const vec3 &n) {
+        const vec3 lv = (ls.pos[i] - p) * ls.radius[i];
+        const float att = lv.length2();
+        if (att >= 1.0f || att <= 0.0f || ls.intensity[i] <= 0.0f) return 0.0f;
+        const float lum = n.dot(lv) / sqrtf(att);
+        return lum > 0.0f ? lum * (1.0f - att) * ls.intensity[i] : 0.0f;
+    }
+
+    // A vertex's light (0..255, 128 = 1.0) and fog factor (0..1)
+    void shade(const Vertex &v, bool white, float &l, float &f) {
+        const vec3 p = vec3(float(v.coord.x), float(v.coord.y), float(v.coord.z));
+        vec3 n = vec3(float(v.normal.x), float(v.normal.y), float(v.normal.z));
+        const float nl = n.length();
+        n = nl > 0.0f ? n * (1.0f / nl) : vec3(0.0f);
+        float dif = (white ? 1.0f : (v.color.x + v.color.y + v.color.z) * (1.0f / 765.0f)) * ls.matX * 2.0f;
+        const float vlight = (v.light.x + v.light.y + v.light.z) * (1.0f / 765.0f);
+        float L;
+        switch (ls.type) {
+            case 3 :                      // Shader::ENTITY
+                L = ls.matY;
+                for (int i = 0; i < MAX_LIGHTS; i++) L += lightTerm(i, p, n);
+                break;
+            case 2 :                      // Shader::ROOM
+                L = vlight;
+                for (int i = 1; i < MAX_LIGHTS; i++) L += lightTerm(i, p, n);
+                break;
+            case 0 : {                    // Shader::SPRITE: lit toward the eye
+                vec3 e = ls.view - p;
+                const float el = e.length();
+                e = el > 0.0f ? e * (1.0f / el) : vec3(0.0f);
+                L = vlight * ls.matY;
+                for (int i = 1; i < MAX_LIGHTS; i++) L += lightTerm(i, p, e);
+                break;
+            }
+            case 1 :                      // Shader::FLASH: unlit
+                dif += ls.matW;
+                L = 1.0f;
+                break;
+            default :
+                L = 1.0f;
+        }
+        float b = dif * L;
+        f = 1.0f;
+        if (ls.fogDensity > 0.0f) {
+            f = expf(-(ls.view - p).length() * ls.fogDensity);
+            if (ls.fogBlack) { b *= f; f = 1.0f; }
+        }
+        l = clamp(b * 128.0f, 0.0f, 255.0f);
     }
 
     // The plane through three (x, y, f): f at pixel (x, y) is a + bx * x + by * y,
@@ -559,6 +596,12 @@ namespace GAPI {
             plane(t.vw, sx, sy, a.v * iw[0], b.v * iw[1], c.v * iw[2], inv);
         }
         plane(t.l, sx, sy, a.l, b.l, c.l, inv);
+        // a coloured fog, mixed per pixel: only where it shows
+        if (d.mode != ra::RGBA && ls.fogDensity > 0.0f && !ls.fogBlack && min(a.f, min(b.f, c.f)) < 0.995f) {
+            t.flags |= ra::F_FOG;
+            t.fog = ls.fogColor;
+            plane(t.f, sx, sy, a.f * 256.0f, b.f * 256.0f, c.f * 256.0f, inv);
+        }
         plane(t.r, sx, sy, a.r, b.r, c.r, inv);
         plane(t.g, sx, sy, a.g, b.g, c.g, inv);
         plane(t.b, sx, sy, a.b, b.b, c.b, inv);
@@ -612,7 +655,7 @@ namespace GAPI {
         swMatrix.viewport(float(vp.x), float(Core::height - vp.y), float(vp.z), -float(vp.w), 0.0f, 1.0f);
         swMatrix = swMatrix * mViewProj * mModel;
 
-        transformLights();
+        setupLighting();
         const float alphaMat = clamp(active.material.w, 0.0f, 1.0f);
 
         // the range's vertices, each transformed once
@@ -649,11 +692,17 @@ namespace GAPI {
             o.qu = (v.texCoord.z > 0) ? float(v.texCoord.z) * (1.0f / 32767.0f) : 1.0f;
             o.qv = (v.texCoord.w > 0) ? float(v.texCoord.w) * (1.0f / 32767.0f) : 1.0f;
             if (d.mode == ra::RGBA) {
-                o.l = 255.0f;
+                o.l = 128.0f;
+                o.f = 1.0f;
                 o.r = float(v.light.x);  o.g = float(v.light.y);  o.b = float(v.light.z);
                 o.a = float(v.light.w) * alphaMat;
             } else {
-                o.l = swShading ? lighting(v, c.w) : 255.0f;    // unshaded: swLit[][0], the palette as it is
+                if (swShading)
+                    shade(v, d.mode == ra::FLAT || (v.color.x == 255 && v.color.y == 255 && v.color.z == 255), o.l, o.f);
+                else {
+                    o.l = 128.0f;                       // unshaded: swLit[][0], the palette as it is
+                    o.f = 1.0f;
+                }
                 o.r = o.g = o.b = 255.0f;
                 o.a = float(v.light.w) * alphaMat;
             }
@@ -663,8 +712,7 @@ namespace GAPI {
         const short4 clip = d.clip;
         for (int i = 0; i + 2 < range.iCount; i += 3) {
             const CV &a = vertexAt(ib[i]), &b = vertexAt(ib[i + 1]), &c = vertexAt(ib[i + 2]);
-            // past the fog, or behind: nothing to draw
-            if (a.w > SW_MAX_DIST && b.w > SW_MAX_DIST && c.w > SW_MAX_DIST && d.mode != ra::RGBA) continue;
+            // behind the eye: nothing to draw
             if (a.z < 0.0f && b.z < 0.0f && c.z < 0.0f) continue;
 
             CV poly[2][12];
@@ -726,32 +774,13 @@ namespace GAPI {
             swPaletteWater[i] = CONV_COLOR((uint32(p.r) * 150) >> 8, (uint32(p.g) * 230) >> 8, (uint32(p.b) * 230) >> 8);
             swPaletteGray[i]  = CONV_COLOR((i * 57) >> 8, (i * 29) >> 8, (i * 112) >> 8);
         }
-        // THE LIGHT'S CURVE, from the level's own shading table: how bright each of
-        // its 32 levels leaves the palette, on average (by luminance, over the
-        // colours bright enough to measure), and between the levels a straight line
-        float level[32];
-        for (int L = 0; L < 32; L++) {
-            float sumIn = 0.0f, sumOut = 0.0f;
-            for (int i = 1; i < 256; i++) {
-                const Color24 &a = palette[i], &b = palette[lightmap[L * 256 + i]];
-                const float la = 0.299f * a.r + 0.587f * a.g + 0.114f * a.b;
-                if (la < 24.0f) continue;
-                sumIn  += la;
-                sumOut += 0.299f * b.r + 0.587f * b.g + 0.114f * b.b;
-            }
-            level[L] = sumIn > 0.0f ? sumOut / sumIn : 1.0f;
-        }
-        // the lit palettes: light l (0..255) is the table's level l >> 2 (its middle,
-        // l = 4 L + 1.5), mapped as the old renderer did -- light 255 is the shading
-        // table's level 0, each of its levels 8 of light -- and between its levels a
-        // straight line
+        // the lit palettes: light l (0..255, 128 = 1.0: shade()) is the table's level
+        // l >> 2, at its middle (l = 4 L + 1.5): the palette times l / 128, as the GL
+        // path multiplies the texture by its light
         const ColorSW *pals[3] = { swPaletteColor, swPaletteWater, swPaletteGray };
         for (int L = 0; L < ra::kLevels; L++) {
             const float light = float(L) * 4.0f + 1.5f;
-            const float f = (255.0f - light) / 8.0f;
-            const int   i = min(30, int(f));
-            const float k = level[i] + (level[i + 1] - level[i]) * (f - float(i));
-            const uint32 m = uint32(clamp(k * 256.0f + 0.5f, 0.0f, 1023.0f));
+            const uint32 m = uint32(clamp(light * 2.0f + 0.5f, 0.0f, 1023.0f));     // 8.8: light / 128 * 256
             for (int p = 0; p < 3; p++)
                 for (int c = 0; c < 256; c++) {
                     const uint32 src = pals[p][c];
@@ -762,10 +791,6 @@ namespace GAPI {
                     swLit[p][0][L * 256 + c] = src;
                 }
         }
-        char line[160];
-        snprintf(line, sizeof(line), "gapi: the shading table's levels 0, 8, 16, 24, 31: %.2f %.2f %.2f %.2f %.2f",
-                 level[0], level[8], level[16], level[24], level[31]);
-        plat_log(line);
 
         swPalette = swPaletteColor;
     }

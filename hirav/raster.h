@@ -27,13 +27,11 @@
 // reaches memory, and the picture is never copied again. Texture coordinates are perspective-correct: u/w and v/w are
 // planes, divided by the 1/w plane at every pixel.
 //
-// THE LIGHT is the game's own FFP model (the old software renderer's, gapi/sw.h):
-// a vertex's intensity 0..255 -- its static light times the ambient, plus the
-// dynamic lights, faded with distance -- interpolated over the face. A LIT
-// PALETTE is the palette at 64 levels of it (kLevels x 256 RGBA8888: the front
-// end builds one for each palette and shading, from the brightness curve it
-// measures in the level's own 32-level shading table), so a pixel's colour is
-// one lookup: lit[level << 8 | index]. The level is the light's top 6 bits after
+// THE LIGHT is the game's GL shaders' (hirav/gapi_hv.h shade()): a vertex's
+// brightness as a light value 0..255 (128 = 1.0, the texture as it is; 255 about
+// twice), interpolated over the face. A LIT PALETTE is the palette at 64 levels of
+// it (kLevels x 256 RGBA8888: the front end builds one for each palette and
+// shading), so a pixel's colour is one lookup: lit[level << 8 | index]. The level is the light's top 6 bits after
 // a 2 x 2 ordered dither of its bottom 2, so a gradient keeps all 256 steps to
 // the eye.
 #include <stdint.h>
@@ -50,6 +48,7 @@ enum Flags : uint8_t {
 	F_ALPHA_TEST  = 4,
 	F_COLOR_WRITE = 8,
 	F_WARP        = 16,       // the texture is warped (qu, qv): u = (u qu/w) / (qu/w)
+	F_FOG         = 32,       // mixed toward `fog` by the plane f (256: none of it)
 };
 
 // A plane over the screen: value(x, y) = a + bx * x + by * y at pixel (x, y), its
@@ -71,7 +70,9 @@ struct Tri {
 	Plane iw;                    // 1/w
 	Plane uw, vw;                // u/w, v/w (texels: TILE in 0..256, RGBA in 0..tw/th); warped: u qu/w, v qv/w
 	Plane qu, qv;                // F_WARP: qu/w, qv/w, the texture's own divisors
-	Plane l;                     // TILE, FLAT: the light, 0..255 (screen-linear)
+	Plane l;                     // TILE, FLAT: the light, 0..255, 128 = 1.0 (screen-linear)
+	Plane f;                     // F_FOG: how much of the picture is left, 0..256 (screen-linear)
+	uint32_t fog;                // F_FOG: the fog's colour, RGBA8888
 	Plane r, g, b, a;            // RGBA: the vertex colour, 0..255 (screen-linear); the alpha for every mode
 	const void *tex;             // TILE: 64 KiB of indices; RGBA: tw x th of RGBA8888
 	const uint32_t *lit;         // TILE, FLAT: the lit palette, kLevels x 256 RGBA8888
