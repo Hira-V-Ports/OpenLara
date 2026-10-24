@@ -99,6 +99,15 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
   widening multiply-adds. A tile's alpha is filtered and tested (half and more drawn), so a
   leaf's or a grate's edge is sharp however close; but a room's blended face lying flat --
   the water's surface -- blends by its filtered alpha, as the GL path: its sparkles fade.
+- **The water** (each its setting, all on by default): under water, the light shimmers a
+  vertex at a time (the GL path's `VERT_CAUSTICS`: a room's own light, a model's ambient,
+  x 0.5 + 0.75 |sin|), and **caustics** play over the floors and up-facing surfaces a pixel at
+  a time (its `OPT_CAUSTICS`, the pattern made rather than simulated: 128 x 128 bytes a frame,
+  six waves through a bent space, tiling the world every 1024 units; the pixel's place in the
+  world perspective-correct; ~1-2 cycles a pixel under water); the view **sways** while the
+  camera is under water (vertices moved in clip space: clipped edges move with them); the
+  water's **surface ripples** (its texture coordinates, a pixel at a time). Measured with
+  everything as if under water (`water_test`): ~+0.4 ms preparing, ~+0.3 ms drawing.
 - **The blob shadows** and **the inventory over the blurred, grayed game** (the GL path's;
   the FFP had neither): `level.h` and `inventory.h`, marked `HIRAV:`. The background is made
   as the inventory opens, every step on all the threads (~4.4 ms).
@@ -132,11 +141,13 @@ while it lasts; the gap and what was seen are logged with the next picture
 Every one is marked `HIRAV:` in the source.
 
 - `core.h`: the `__HIRAV__` platform; `gapi_hv.h` in place of `gapi/sw.h`.
-- `cache.h`: the shader cache tells the back end the pass and kind of geometry it binds.
+- `cache.h`: the shader cache tells the back end the pass and kind of geometry it binds,
+  and whether it is under water.
 - `inventory.h`: the title's quad not scaled by 1/32767 (the PSP's GPU reads 16-bit
   coordinates normalised; ours, as GL, as they are); the in-game inventory's background
   captured from the last frame, and drawn.
-- `level.h`: the blob shadows drawn; every tile's mip chain made as the level loads.
+- `level.h`: the blob shadows drawn; every tile's mip chain made as the level loads; whether
+  the camera is under water, for the back end.
 - `sound.h`: a music track decoded from its file as it plays.
 - `video.h`: the frame copied by the vector unit.
 
@@ -145,7 +156,9 @@ Every one is marked `HIRAV:` in the source.
 From the Launcher, or `hirav-remote launch /sd/apps/OpenLara.app [LEVEL]` (LEVEL: a path
 under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--seconds N` (a
 report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
-(640x480), `scale`, `filter`, `mipmap`, and for measuring `threads`, `vector`, `bench`,
+(640x480; 928x696 the largest a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`,
+`caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, and for measuring `threads`,
+`vector`, `bench`, `water_test` (every room and the view as if under water),
 `replay = N` (frame N redrawn on one thread, whole and in parts: the game stops for it) and
 `dump = N` (frame N's draws, a line each). Every five
 seconds the console has what a picture took (the game's step, the drawing, the waits for a

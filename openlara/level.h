@@ -2621,6 +2621,9 @@ struct Level : IGame {
 
     virtual void renderView(int roomIndex, bool water, bool showUI, int roomsCount = 0, RoomDesc *roomsList = NULL) {
         PROFILE_MARKER("VIEW");
+    #ifdef _OS_HIRAV
+        GAPI::viewUnderwater = camera->isUnderwater();   // HIRAV: the view wobbles under water (hirav/gapi_hv.h)
+    #endif
 
         if (water && waterCache)
             waterCache->reset();

@@ -33,9 +33,7 @@
 #include "core.h"
 #include "raster.h"
 #include "plat.h"
-#if defined(__riscv_vector)
-#include <riscv_vector.h>
-#endif
+#include "vmath.h"
 
 #define PROFILE_MARKER(title)
 #define PROFILE_LABEL(id, name, label)
@@ -56,6 +54,18 @@ namespace GAPI {
     // kind of geometry -- the trapezoid warp is room and model faces' alone (a
     // sprite's texCoord.zw is its corner's offset, not a warp).
     int shaderPass = 0, shaderType = 0;
+    bool shaderUnderwater = false;        // and whether it is under water (cache.h, HIRAV)
+    bool viewUnderwater = false;          // the camera is (level.h renderView, HIRAV)
+
+    // THE WATER'S EFFECTS (the settings, all on by default): under water, the light
+    // shimmers a vertex at a time (`caustics_vertex`: the GL path's VERT_CAUSTICS) and
+    // caustics play over the floors a pixel at a time (`caustics_pixel`: its
+    // OPT_CAUSTICS, the pattern made, not simulated); the view sways while the camera is
+    // under (`wobble`: the original game's); the water's surface ripples (`ripple`)
+    int fxCausticsVertex = 1, fxCausticsPixel = 1, fxWobble = 1, fxRipple = 1;
+    int fxTest = 0;                       // (`water_test`: every room and the view as if under water)
+    uint8   swCaustic[ra::kCausticSize * ra::kCausticSize];
+    bool    frameUnderwater = false;      // a draw under water this frame: the caustics made
 
     template <typename T>
     inline T* grow(T *&a, int &cap, int need) {
@@ -265,6 +275,11 @@ namespace GAPI {
         float fogDensity;
         bool  fogBlack;
         uint32 fogColor;
+        // under water (the caustics): the clock, the water's level (y, down the world)
+        // and the model's rows, its space to the world's
+        bool  uw;
+        float time, waterY;
+        float mx[4], my[4], mz[4];
     };
 
     // A draw's lights and eye in the model's space: the vertices need no transform to
@@ -285,6 +300,14 @@ namespace GAPI {
         ls.fogBlack   = swFog.x < 1.0f / 255.0f && swFog.y < 1.0f / 255.0f && swFog.z < 1.0f / 255.0f;
         ls.fogColor   = CONV_COLOR(uint32(clamp(swFog.x * 255.0f, 0.0f, 255.0f)), uint32(clamp(swFog.y * 255.0f, 0.0f, 255.0f)),
                                    uint32(clamp(swFog.z * 255.0f, 0.0f, 255.0f)));
+        ls.uw     = (shaderUnderwater || fxTest) && Core::pass == Core::passCompose && (shaderType == 2 || shaderType == 3);
+        if (fxTest && !shaderUnderwater) Core::params.y = -1e9f;      // (all of it below the water)
+        ls.time   = Core::params.x;
+        ls.waterY = Core::params.y;
+        const mat4 &mm = mModel;
+        ls.mx[0] = mm.e00;  ls.mx[1] = mm.e01;  ls.mx[2] = mm.e02;  ls.mx[3] = mm.e03;
+        ls.my[0] = mm.e10;  ls.my[1] = mm.e11;  ls.my[2] = mm.e12;  ls.my[3] = mm.e13;
+        ls.mz[0] = mm.e20;  ls.mz[1] = mm.e21;  ls.mz[2] = mm.e22;  ls.mz[3] = mm.e23;
     }
 
     inline float lightTerm(const LightSetup &ls, int i, const vec3 &p, const vec3 &n) {
@@ -371,6 +394,7 @@ namespace GAPI {
         Draw          d;
         bool          colored, mayWarp, shading;
         bool          flatW;              // w the same for every vertex: no perspective (emit())
+        bool          wobble;             // the view under water: its vertices sway (`wobble`)
         int           cull;
         float         alphaMat;
         mat4          m;                  // viewport x view-projection x model
@@ -415,6 +439,7 @@ namespace GAPI {
         float f;                  // the fog factor, 0..1 (1: none)
         float r, g, b, a;         // 0..255
         float sx, sy, iw;         // on the screen (x/w, y/w) and 1/w: set with the position when w > 0
+        float wx, wz, cw;         // under water: the world's x and z, the caustics' weight
     };
 
     inline CV lerp(const CV &p, const CV &q, float t) {
@@ -466,7 +491,7 @@ namespace GAPI {
     // holds, a value an array (CV's order), small and so always in the cache. (The
     // whole frame's in arrays of their own cost more in cache misses than the work.)
     enum { V_COUNT = int(sizeof(CV) / sizeof(float)), kWindow = 512 };
-    enum { CV_X, CV_Y, CV_Z, CV_W, CV_U, CV_V, CV_QU, CV_QV, CV_L, CV_F, CV_R, CV_G, CV_B, CV_A, CV_SX, CV_SY, CV_IW };
+    enum { CV_X, CV_Y, CV_Z, CV_W, CV_U, CV_V, CV_QU, CV_QV, CV_L, CV_F, CV_R, CV_G, CV_B, CV_A, CV_SX, CV_SY, CV_IW, CV_WX, CV_WZ, CV_CW };
 
     inline void cvFrom(CV &o, float *const *a, int i) {
         float *d = &o.x;
@@ -581,12 +606,26 @@ namespace GAPI {
             plane(t.b, sx, sy, a.b, b.b, c.b, inv);
         }
         plane(t.a, sx, sy, a.a, b.a, c.a, inv);
+        // the water's effects: the caustics' place in the world (x/w, z/w: divided by
+        // 1/w a pixel) and weight; the ripple on the water's surface
+        t.fx = 0;
+        t.time = r.ls.time;
+        t.caustic = NULL;
+        if (r.ls.uw && fxCausticsPixel && d.mode != ra::RGBA) {
+            t.fx |= ra::FX_CAUSTICS;
+            t.caustic = swCaustic;
+            plane(t.cx, sx, sy, a.wx * iw[0], b.wx * iw[1], c.wx * iw[2], inv);
+            plane(t.cz, sx, sy, a.wz * iw[0], b.wz * iw[1], c.wz * iw[2], inv);
+            plane(t.cw, sx, sy, a.cw, b.cw, c.cw, inv);
+        }
+        if (d.soft && fxRipple) t.fx |= ra::FX_RIPPLE;
     }
 
     // A vertex, by the scalar code (the vector unit's, vertexBlock(), does the same)
     void vertexOne(const Rec &r, const Vertex &v, float *const *out, int at) {
         const Draw &d = r.d;
         CV o;
+        o.wx = o.wz = o.cw = 0.0f;           // (the water's effects: the vector unit's alone)
         const vec4 c = r.m * vec4(float(v.coord.x), float(v.coord.y), float(v.coord.z), 1.0f);
         o.x = c.x;  o.y = c.y;  o.z = c.z;  o.w = c.w;
         project(o);
@@ -698,10 +737,33 @@ namespace GAPI {
             const VF cx = row(m.e00, m.e01, m.e02, m.e03), cy = row(m.e10, m.e11, m.e12, m.e13);
             const VF cz = row(m.e20, m.e21, m.e22, m.e23), cw = row(m.e30, m.e31, m.e32, m.e33);
             const VF iw = __riscv_vfmerge_vfm_f32m2(vrcp(cw, vl), 0.0f, __riscv_vmfle_vf_f32m2_b16(cw, 0.0f, vl), vl);
-            put(CV_X, cx);  put(CV_Y, cy);  put(CV_Z, cz);  put(CV_W, cw);
+            VF vx = cx, vy = cy;
+            if (r.wobble) {
+                // THE VIEW UNDER WATER sways: each vertex moved on the screen by waves along
+                // its place there (in clip space, x w: a clipped edge moves with it)
+                const VF sx0 = __riscv_vfmul_vv_f32m2(cx, iw, vl), sy0 = __riscv_vfmul_vv_f32m2(cy, iw, vl);
+                const float A = 3.5f * float(Core::width) / 640.0f;
+                const VF dx = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sy0, 0.035f, vsplat(ls.time * 3.3f, vl), vl), vl), A, vl);
+                const VF dy = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sx0, 0.030f, vsplat(ls.time * 2.7f, vl), vl), vl), A, vl);
+                vx = __riscv_vfmacc_vv_f32m2(cx, dx, cw, vl);
+                vy = __riscv_vfmacc_vv_f32m2(cy, dy, cw, vl);
+            }
+            put(CV_X, vx);  put(CV_Y, vy);  put(CV_Z, cz);  put(CV_W, cw);
             put(CV_IW, iw);
-            put(CV_SX, __riscv_vfmul_vv_f32m2(cx, iw, vl));
-            put(CV_SY, __riscv_vfmul_vv_f32m2(cy, iw, vl));
+            put(CV_SX, __riscv_vfmul_vv_f32m2(vx, iw, vl));
+            put(CV_SY, __riscv_vfmul_vv_f32m2(vy, iw, vl));
+            // under water: the place in the world (the caustics), and whether below the
+            // water's level (a model half out of it)
+            VF wx = px, wy = py, wz = pz;
+            VM below = __riscv_vmset_m_b16(vl);
+            if (ls.uw) {
+                auto wrow = [&](const float *e) {
+                    return __riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(vsplat(e[3], vl), e[0], px, vl), e[1], py, vl), e[2], pz, vl);
+                };
+                wx = wrow(ls.mx);  wy = wrow(ls.my);  wz = wrow(ls.mz);
+                if (ls.type == 3) below = __riscv_vmfge_vf_f32m2_b16(wy, ls.waterY, vl);
+                put(CV_WX, wx);  put(CV_WZ, wz);  put(CV_CW, vsplat(0.0f, vl));
+            }
             // the texture coordinates and their warp
             const VF tx = s16(pt), ty = s16(pt + 2), tz = s16(pt + 4), tw = s16(pt + 6);
             put(CV_U, rgba ? __riscv_vfmul_vf_f32m2(tx, tus, vl) : __riscv_vfadd_vf_f32m2(tx, 0.5f, vl));
@@ -748,14 +810,31 @@ namespace GAPI {
                         const VF t = __riscv_vfmul_vf_f32m2(__riscv_vfmul_vv_f32m2(lum, __riscv_vfrsub_vf_f32m2(att, 1.0f, vl), vl), ls.intensity[li], vl);
                         return __riscv_vfadd_vv_f32m2_mu(ok, L, L, t, vl);
                     };
+                    // under water: the light shimmers (the GL path's VERT_CAUSTICS: a model's
+                    // ambient, a room's own light, x 0.5 + 0.75 |sin(world . (1, 1, 1) / 1024 + t)|),
+                    // and an upward face takes the caustics (their weight: light units a byte)
+                    VF shimmer = vsplat(1.0f, vl);
+                    if (ls.uw) {
+                        if (fxCausticsVertex) {
+                            const VF ph = __riscv_vfmadd_vf_f32m2(__riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(wx, wy, vl), wz, vl),
+                                                                  1.0f / 1024.0f, vsplat(ls.time * 1.6f, vl), vl);
+                            shimmer = __riscv_vfmadd_vf_f32m2(__riscv_vfabs_v_f32m2(hv::vsin(ph, vl), vl), 0.75f, vsplat(0.5f, vl), vl);
+                            shimmer = __riscv_vfmerge_vfm_f32m2(shimmer, 1.0f, __riscv_vmnot_m_b16(below, vl), vl);
+                        }
+                        if (fxCausticsPixel) {
+                            const VF nyw = __riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(__riscv_vfmul_vf_f32m2(nx, ls.my[0], vl), ls.my[1], ny, vl), ls.my[2], nz, vl);
+                            const VF kw = __riscv_vfmul_vf_f32m2(__riscv_vfmax_vf_f32m2(__riscv_vfneg_v_f32m2(nyw, vl), 0.0f, vl), 0.55f, vl);
+                            put(CV_CW, __riscv_vfmerge_vfm_f32m2(kw, 0.0f, __riscv_vmnot_m_b16(below, vl), vl));
+                        }
+                    }
                     VF L;
                     switch (ls.type) {
                         case 3 :                      // Shader::ENTITY
-                            L = vsplat(ls.matY, vl);
+                            L = __riscv_vfmul_vf_f32m2(shimmer, ls.matY, vl);
                             for (int li = 0; li < MAX_LIGHTS; li++) L = term(L, li, nx, ny, nz);
                             break;
                         case 2 :                      // Shader::ROOM
-                            L = vlight;
+                            L = __riscv_vfmul_vv_f32m2(vlight, shimmer, vl);
                             for (int li = 1; li < MAX_LIGHTS; li++) L = term(L, li, nx, ny, nz);
                             break;
                         case 0 : {                    // Shader::SPRITE: lit toward the eye
@@ -1162,6 +1241,9 @@ namespace GAPI {
         // none is left
         Flush fl;
         plat_doing("preparing", NULL);
+        // the caustics for this frame, when anything is under water
+        if (frameUnderwater && fxCausticsPixel) ra::make_caustics(swCaustic, Core::params.x * 1.6f);
+        frameUnderwater = false;
         makeParts();
         plat_parallel(trianglePass, NULL, frameTPartCount);
         const uint64 t1 = plat_time_us();
@@ -1401,6 +1483,11 @@ namespace GAPI {
 
 // ---- the device -------------------------------------------------------------------
     void init() {
+        fxCausticsVertex = plat_setting("caustics_vertex", 1);
+        fxCausticsPixel  = plat_setting("caustics_pixel", 1);
+        fxWobble         = plat_setting("wobble", 1);
+        fxRipple         = plat_setting("ripple", 1);
+        fxTest           = plat_setting("water_test", 0);
         LOG("Renderer : %s\n", "Hira-V (perspective-correct, depth, RVV, prepared and drawn over the harts)");
         support.texNPOT = true;
     }
@@ -1586,7 +1673,9 @@ namespace GAPI {
         r.m.viewport(float(vp.x), float(Core::height - vp.y), float(vp.z), -float(vp.w), 0.0f, 1.0f);
         r.m = r.m * mViewProj * mModel;
         r.flatW = fabsf(r.m.e30) + fabsf(r.m.e31) + fabsf(r.m.e32) < 1e-6f * fabsf(r.m.e33);
+        r.wobble = fxWobble && (viewUnderwater || fxTest) && Core::pass == Core::passCompose && !r.flatW;
         setupLighting(r.ls);
+        frameUnderwater |= r.ls.uw;
 
         // the vertices it names (a room's are a run of the level's one mesh)
         int minIndex = 65535, maxIndex = 0;

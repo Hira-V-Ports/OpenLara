@@ -34,6 +34,8 @@
 // (mip_level()) -- one for a triangle in a band, from the middle of it (draw_tri()).
 #include "raster.h"
 #include "plat.h"
+#include "vmath.h"
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #if defined(__riscv_vector)
@@ -178,6 +180,12 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		float uf, vf;
 		if (t.flags & F_WARP) { uf = at(t.uw, fx, fy) / at(t.qu, fx, fy); vf = at(t.vw, fx, fy) / at(t.qv, fx, fy); }
 		else { const float w = 1.0f / iw; uf = at(t.uw, fx, fy) * w; vf = at(t.vw, fx, fy) * w; }
+		if ((t.fx & FX_RIPPLE) && t.mode == TILE)
+		{
+			const float u0 = uf;
+			uf += 1.5f * sinf(vf * 0.19634954f + t.time * 2.0f);
+			vf += 1.5f * sinf(u0 * 0.19634954f + t.time * 2.6f);
+		}
 		if (t.mode == TILE)
 		{
 			// kept inside the face's texture (run_rvv())
@@ -227,7 +235,17 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 	}
 	else
 		c = t.flat;
-	if (t.mode != RGBA) c = lit(t, c, to_u8(at(t.l, fx, fy))) | 0xFF000000u;
+	if (t.mode != RGBA)
+	{
+		float l = at(t.l, fx, fy);
+		if ((t.fx & FX_CAUSTICS) && t.caustic)
+		{
+			const float w = 1.0f / iw, k = float(kCausticSize) / 1024.0f;
+			const int cx = floor_i(at(t.cx, fx, fy) * w * k) & (kCausticSize - 1), cz = floor_i(at(t.cz, fx, fy) * w * k) & (kCausticSize - 1);
+			l += float(t.caustic[cz * kCausticSize + cx]) * at(t.cw, fx, fy);
+		}
+		c = lit(t, c, to_u8(l)) | 0xFF000000u;
+	}
 	if (t.flags & F_FOG) c = lerp_b(t.fog, c, fog_of(at(t.f, fx, fy)));
 	const bool soft = t.mode == TILE && t.soft;
 	if (soft && t.blend == B_PREMULT)
@@ -376,6 +394,11 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	const float fband = float(band0);
 	const Plane pdz = t.dz;
 	const bool zdepth = t.flags & F_ZDEPTH;
+	// the water's effects: the caustics (their planes and texture) and the ripple
+	const bool caus = (t.fx & FX_CAUSTICS) && t.caustic && !rgba, ripple = (t.fx & FX_RIPPLE) && tile;
+	const Plane pcx = t.cx, pcz = t.cz, pcw = t.cw;
+	const uint8_t *ctex = t.caustic;
+	const float rt = t.time;
 	const Plane piw = t.iw, puw = t.uw, pvw = t.vw, pqu = t.qu, pqv = t.qv, pl = t.l, pf = t.f;
 	const Plane pr = t.r, pg = t.g, pb = t.b, pa = t.a;
 	const uint32_t fogc = t.fog, flatc = t.flat, tr = t.tint[0], tg = t.tint[1], tb = t.tint[2];
@@ -426,6 +449,15 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			if (warp) { wu = recip(plane(pqu)); wv = recip(plane(pqv)); }
 			else wu = wv = recip(iw);
 			vf u = __riscv_vfmul_vv_f32m2(uw, wu, vl), v = __riscv_vfmul_vv_f32m2(vw, wv, vl);
+			if (ripple)
+			{
+				// the water's surface: each coordinate moved by a wave along the other,
+				// 1.5 texels, 32 texels long, drifting
+				const vf du = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(v, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.0f, vl), vl), vl), 1.5f, vl);
+				const vf dv = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(u, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.6f, vl), vl), vl), 1.5f, vl);
+				u = __riscv_vfadd_vv_f32m2(u, du, vl);
+				v = __riscv_vfadd_vv_f32m2(v, dv, vl);
+			}
 			if (tile)
 			{
 				u = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(u, ulo, vl), uhi, vl);
@@ -494,7 +526,23 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 		if (!rgba)
 		{
 			// lit: the light (0..255) a byte each, or tinted per channel; alpha x 1
-			const vu li = vclamp_u8(plane(pl), vl);
+			vf lf = plane(pl);
+			if (caus)
+			{
+				// the caustics: the pixel's place in the world (x/w, z/w by w, perspective-
+				// correct), its texel of them (8 world units each), times the weight
+				const vf w = __riscv_vfmul_vv_f32m2(__riscv_vfrec7_v_f32m2(iw, vl), __riscv_vfnmsac_vv_f32m2(
+					__riscv_vfmv_v_f_f32m2(2.0f, vl), iw, __riscv_vfrec7_v_f32m2(iw, vl), vl), vl);
+				const float k = float(kCausticSize) / 1024.0f;
+				const vu cxi = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(__riscv_vfcvt_x_f_v_i32m2_rm(
+					__riscv_vfmul_vf_f32m2(__riscv_vfmul_vv_f32m2(plane(pcx), w, vl), k, vl), __RISCV_FRM_RDN, vl)), kCausticSize - 1, vl);
+				const vu czi = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(__riscv_vfcvt_x_f_v_i32m2_rm(
+					__riscv_vfmul_vf_f32m2(__riscv_vfmul_vv_f32m2(plane(pcz), w, vl), k, vl), __RISCV_FRM_RDN, vl)), kCausticSize - 1, vl);
+				const vu at = __riscv_vor_vv_u32m2(__riscv_vsll_vx_u32m2(czi, 7, vl), cxi, vl);
+				const vu cv = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, ctex, at, vl), vl);
+				lf = __riscv_vfmacc_vv_f32m2(lf, __riscv_vfcvt_f_xu_v_f32m2(cv, vl), plane(pcw), vl);
+			}
+			const vu li = vclamp_u8(lf, vl);
 			vu mul;
 			if (tint)
 			{
@@ -704,6 +752,60 @@ void copy(void *d, const void *s, size_t n)
 #else
 	memcpy(d, s, n);
 #endif
+}
+
+// THE CAUSTICS (raster.h): at texel (i, j) of the tile, a = 2 pi i / 128 and
+// b = 2 pi j / 128, first bent by two slow waves of each other (the cells irregular,
+// not a grid), then s the sum of six waves of them, each its own direction and speed;
+// every frequency whole across the tile, so it tiles. The light (1 - |s| / 3)^6 --
+// bright only near the zeros of s: a web of lines that drifts and changes
+struct Wave { float ka, kb, kt; };
+static const Wave kWaves[6] = {
+	{ 2.0f,  1.0f,  1.6f }, { 1.0f, -3.0f, -1.3f }, { 3.0f,  2.0f,  2.1f },
+	{-2.0f,  3.0f, -1.8f }, { 4.0f, -1.0f,  1.1f }, {-1.0f,  4.0f, -2.4f },
+};
+void make_caustics(uint8_t *out, float t)
+{
+	const int n = kCausticSize;
+	const float step = 6.28318531f / float(n);
+	for (int j = 0; j < n; ++j)
+	{
+		const float b0 = float(j) * step;
+#if defined(__riscv_vector)
+		for (int i = 0; i < n;)
+		{
+			const size_t vl = __riscv_vsetvl_e32m2(size_t(n - i));
+			const vf a0 = __riscv_vfmul_vf_f32m2(__riscv_vfcvt_f_xu_v_f32m2(__riscv_vadd_vx_u32m2(__riscv_vid_v_u32m2(vl), uint32_t(i), vl), vl), step, vl);
+			// the bend
+			const vf bb = __riscv_vfmv_v_f_f32m2(b0, vl);
+			const vf a = __riscv_vfmacc_vf_f32m2(a0, 0.7f, hv::vsin(__riscv_vfadd_vf_f32m2(bb, 0.9f * t, vl), vl), vl);
+			const vf b = __riscv_vfmacc_vf_f32m2(bb, 0.7f, hv::vsin(__riscv_vfadd_vf_f32m2(__riscv_vfmul_vf_f32m2(a0, 2.0f, vl), -0.7f * t, vl), vl), vl);
+			vf s = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+			for (const Wave &w : kWaves)
+				s = __riscv_vfadd_vv_f32m2(s, hv::vsin(__riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(
+					__riscv_vfmv_v_f_f32m2(w.kt * t, vl), w.ka, a, vl), w.kb, b, vl), vl), vl);
+			vf c = __riscv_vfrsub_vf_f32m2(__riscv_vfmul_vf_f32m2(__riscv_vfabs_v_f32m2(s, vl), 1.0f / 3.0f, vl), 1.0f, vl);
+			c = __riscv_vfmax_vf_f32m2(c, 0.0f, vl);
+			const vf c2 = __riscv_vfmul_vv_f32m2(c, c, vl);
+			c = __riscv_vfmul_vv_f32m2(__riscv_vfmul_vv_f32m2(c2, c2, vl), c2, vl);    // ^6
+			const vu q = __riscv_vfcvt_rtz_xu_f_v_u32m2(__riscv_vfmul_vf_f32m2(c, 255.0f, vl), vl);
+			__riscv_vse8_v_u8mf2(out + j * n + i, __riscv_vncvt_x_x_w_u8mf2(__riscv_vncvt_x_x_w_u16m1(q, vl), vl), vl);
+			i += int(vl);
+		}
+#else
+		for (int i = 0; i < n; ++i)
+		{
+			const float a0 = float(i) * step;
+			const float a = a0 + 0.7f * sinf(b0 + 0.9f * t), b = b0 + 0.7f * sinf(2.0f * a0 - 0.7f * t);
+			float s = 0.0f;
+			for (const Wave &w : kWaves) s += sinf(w.ka * a + w.kb * b + w.kt * t);
+			float c = 1.0f - fabsf(s) * (1.0f / 3.0f);
+			c = c < 0.0f ? 0.0f : c;
+			const float c2 = c * c;
+			out[j * n + i] = uint8_t(c2 * c2 * c2 * 255.0f);
+		}
+#endif
+	}
 }
 
 // A tile's mip chain. Level 0 the palette's colours (alpha 0 at index 0, the hole);

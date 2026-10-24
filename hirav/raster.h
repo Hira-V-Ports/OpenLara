@@ -79,6 +79,11 @@ struct Tri {
 	uint8_t flags;
 	uint8_t soft;                // TILE, blended: blended by the texture's filtered alpha (its edges
 	                             // fade: the water's surface); else (and opaque) the alpha is tested
+	uint8_t fx;                  // Fx
+	float time;                  // FX_RIPPLE: the clock, seconds
+	Plane cx, cz, cw;            // FX_CAUSTICS: the world's x/w and z/w, and the caustics' weight
+	                             // (light units for a byte of 255; screen-linear)
+	const uint8_t *caustic;      // FX_CAUSTICS: kCausticSize squared
 	Plane iw;                    // 1/w
 	Plane dz;                    // F_ZDEPTH: the depth, nearer larger (0: nothing drawn), for a
 	                             // projection without perspective (w the same everywhere): 1 - z/w
@@ -95,6 +100,19 @@ struct Tri {
 	const void *tex;             // TILE: its Mip; RGBA: tw x th of RGBA8888
 	uint16_t tw, th;             // RGBA: the texture's size (powers of two are not assumed)
 };
+
+// The water's effects (Tri::fx; the `caustics_pixel` and `ripple` settings)
+enum Fx : uint8_t {
+	FX_CAUSTICS = 1,          // TILE, FLAT: light added from the caustics (Tri::caustic) at the
+	                          // pixel's place in the world (cx, cz), by cw: an underwater floor's
+	FX_RIPPLE   = 2,          // TILE: the texture's coordinates rippled (the water's surface)
+};
+
+// THE CAUSTICS: 128 x 128 bytes of light, tiling a square of the world 1024 units a side,
+// made for time t (seconds); a web of bright lines drifting (sums of waves whose zeros
+// are the lines), as the GL path's water simulation's look
+constexpr int kCausticSize = 128;
+void make_caustics(uint8_t *out, float t);
 
 enum CmdKind : uint8_t { C_TRI = 0, C_CLEAR };
 

@@ -197,6 +197,7 @@ struct ShaderCache {
     #ifdef _OS_HIRAV
         GAPI::shaderPass = pass;    // HIRAV: what the draws that follow are (hirav/gapi_hv.h)
         GAPI::shaderType = type;
+        GAPI::shaderUnderwater = (fx & FX_UNDERWATER) != 0;
     #endif
 
         Shader *shader = getShader(pass, type, fx);
