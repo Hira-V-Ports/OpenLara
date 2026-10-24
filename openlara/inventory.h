@@ -1438,6 +1438,13 @@ struct Inventory {
     }
 
     void prepareBackground() {
+        #ifdef _OS_HIRAV // HIRAV: the last frame, blurred and grayed by the back end (hirav/gapi_hv.h)
+            if (Core::settings.detail.stereo != Core::Settings::STEREO_VR) {
+                getBackgroundTarget(0);
+                GAPI::captureBackground(background[0]);
+            }
+            return;
+        #endif
         #ifdef FFP
             return;
         #endif
@@ -1853,7 +1860,7 @@ struct Inventory {
         vertices[3].texCoord = short4(    0,     0, 0, 0);
 
         Texture *backTex = NULL;
-    #ifdef FFP
+    #if defined(FFP) && !defined(_OS_HIRAV) // HIRAV: our FFP has the captured background
         backTex = Core::blackTex;
 
         mat4 m;
@@ -1862,6 +1869,9 @@ struct Inventory {
         Core::mModel.identity();
 
     #else
+        #ifdef _OS_HIRAV
+            Core::mModel.identity();     // HIRAV: our FFP transforms by it (the GL path does not)
+        #endif
         if (Core::settings.detail.stereo == Core::Settings::STEREO_VR || !background[0]) {
             backTex = Core::blackTex; // black background 
         } else {

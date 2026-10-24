@@ -174,6 +174,8 @@ namespace GAPI {
     uint32  clearColor = 0xFF000000u;
     vec4    swFog = vec4(0.0f);           // setFog's: rgb the colour, w the density
     bool    rotate90 = false;             // the 3DS's; named by shared code
+    const ColorSW *swLastColor = NULL;    // the last frame drawn (flush), and its pitch
+    int     swLastPitch = 0;
 
     template <typename T>
     inline T* grow(T *&a, int &cap, int need) {
@@ -797,6 +799,60 @@ namespace GAPI {
         }
         memset(stats.dips, 0, sizeof(stats.dips));
         frameItemCount = frameRecCount = frameVertCount = frameIdxCount = frameCmdCount = 0;
+        swLastColor = swColor;
+        swLastPitch = swPitch;
+    }
+
+    // THE INVENTORY'S BACKGROUND (inventory.h prepareBackground, HIRAV): the last
+    // frame, as the GL path makes it -- the game's picture in a square texture,
+    // blurred twice (filter.glsl's 5 taps, each way) and grayed (luminance times
+    // 0.75, 0.75, 1.0) -- so the ring floats over the game, not over black.
+    void captureBackground(Texture *dst) {
+        if (!dst || !dst->memory) return;
+        const int W = dst->width, H = dst->height;
+        uint32 *out = (uint32*)dst->memory;
+        if (!swLastColor) { memset(out, 0, size_t(W) * H * 4); return; }
+        // the picture, scaled to the square (a box over each texel's share of it)
+        float *lum = new float[W * H], *tmp = new float[W * H];
+        for (int y = 0; y < H; y++) {
+            const int sy0 = y * Core::height / H, sy1 = max(sy0 + 1, (y + 1) * Core::height / H);
+            for (int x = 0; x < W; x++) {
+                const int sx0 = x * Core::width / W, sx1 = max(sx0 + 1, (x + 1) * Core::width / W);
+                float sum = 0.0f;
+                for (int yy = sy0; yy < sy1; yy++)
+                    for (int xx = sx0; xx < sx1; xx++) {
+                        const uint32 c = swLastColor[yy * swLastPitch + xx];
+                        sum += 0.299f * float(c & 0xFF) + 0.587f * float((c >> 8) & 0xFF) + 0.114f * float((c >> 16) & 0xFF);
+                    }
+                lum[y * W + x] = sum / float((sx1 - sx0) * (sy1 - sy0));
+            }
+        }
+        // the blur: 5 taps, two passes each way (the GL path blurs once at half this
+        // size; twice here at the full one is the same spread)
+        static const float wgt[3] = { 0.2270270270f, 0.3162162162f, 0.0702702703f };
+        static const int   off[3] = { 0, 1, 3 };
+        for (int pass = 0; pass < 2; pass++) {
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++) {
+                    float v = lum[y * W + x] * wgt[0];
+                    for (int k = 1; k < 3; k++)
+                        v += (lum[y * W + clamp(x - off[k], 0, W - 1)] + lum[y * W + clamp(x + off[k], 0, W - 1)]) * wgt[k];
+                    tmp[y * W + x] = v;
+                }
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++) {
+                    float v = tmp[y * W + x] * wgt[0];
+                    for (int k = 1; k < 3; k++)
+                        v += (tmp[clamp(y - off[k], 0, H - 1) * W + x] + tmp[clamp(y + off[k], 0, H - 1) * W + x]) * wgt[k];
+                    lum[y * W + x] = v;
+                }
+        }
+        for (int i = 0; i < W * H; i++) {
+            const uint32 g = uint32(clamp(lum[i] * 0.75f, 0.0f, 255.0f)), b = uint32(clamp(lum[i], 0.0f, 255.0f));
+            out[i] = CONV_COLOR(g, g, b);
+        }
+        delete[] lum;
+        delete[] tmp;
     }
 
 // ---- the device -------------------------------------------------------------------
