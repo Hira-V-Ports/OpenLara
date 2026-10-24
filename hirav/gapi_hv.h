@@ -53,16 +53,77 @@ namespace GAPI {
     // sprite's texCoord.zw is its corner's offset, not a warp).
     int shaderPass = 0, shaderType = 0;
 
+    template <typename T>
+    inline T* grow(T *&a, int &cap, int need) {
+        if (need > cap) {
+            int n = cap ? cap * 2 : 1024;
+            while (n < need) n *= 2;
+            T *b = new T[n];
+            if (a) {
+                memcpy(b, a, sizeof(T) * cap);
+                delete[] a;
+            }
+            a = b;
+            cap = n;
+        }
+        return a;
+    }
+
     ColorSW *swPalette;
     ColorSW swPaletteColor[256];
     ColorSW swPaletteWater[256];
     ColorSW swPaletteGray[256];
     bool    swShading = true;
     Tile8   *curTile;
-    // THE LIT PALETTES (raster.h): each palette (colour, water, gray) at the 64 light
-    // levels, shaded (the palette x light / 128) or not at all (setShading(false)):
-    // swLit[palette][shaded], each ra::kLevels x 256, built by initPalette.
-    uint32  *swLit[3][2];
+    // THE TILES' MIP CHAINS (raster.h): each tile the game binds, as RGBA8888 in the
+    // level's colours and halved down to 1 x 1, made the first time it is drawn and
+    // kept until the next level's palette (initPalette). A water room's tint and the
+    // light are the rasterizer's, per pixel.
+    struct TileMip { const Tile8 *tile; uint64_t *mem; ra::Mip mip; };
+    TileMip *swMips = NULL;  int swMipCount = 0, swMipCap = 0, swMipLast = 0;
+
+    const ra::Mip *mipOf(const Tile8 *tile) {
+        if (swMipLast < swMipCount && swMips[swMipLast].tile == tile) return &swMips[swMipLast].mip;
+        for (int i = 0; i < swMipCount; i++)
+            if (swMips[i].tile == tile) { swMipLast = i; return &swMips[i].mip; }
+        grow(swMips, swMipCap, swMipCount + 1);
+        TileMip &m = swMips[swMipCount];
+        m.tile = tile;
+        m.mem  = new uint64_t[ra::kMipTexels];
+        ra::make_mip(m.mip, m.mem, tile->index, swPaletteColor);
+        swMipLast = swMipCount++;
+        return &m.mip;
+    }
+
+    // Every tile's mip chain at once, as the level loads, on all the drawing threads
+    // (made as a tile is first drawn instead, a new one stopped the game for it)
+    struct PrepareTiles { const Tile8 *tiles; int first; };
+    void prepareTile(void *ctx, int part, int worker) {
+        (void)worker;
+        PrepareTiles &p = *static_cast<PrepareTiles*>(ctx);
+        TileMip &m = swMips[p.first + part];
+        ra::make_mip(m.mip, m.mem, m.tile->index, swPaletteColor);
+    }
+    void prepareTiles(const Tile8 *tiles, int count) {
+        PrepareTiles p = { tiles, swMipCount };
+        grow(swMips, swMipCap, swMipCount + count);
+        for (int i = 0; i < count; i++) {
+            TileMip &m = swMips[swMipCount + i];
+            m.tile = tiles + i;
+            m.mem  = new uint64_t[ra::kMipTexels];
+        }
+        const uint64 t0 = plat_time_us();
+        plat_parallel(prepareTile, &p, count);
+        swMipCount += count;
+        char line[80];
+        snprintf(line, sizeof(line), "gapi: %d tiles' mip chains in %d ms", count, int((plat_time_us() - t0) / 1000));
+        plat_log(line);
+    }
+
+    void freeMips() {
+        for (int i = 0; i < swMipCount; i++) delete[] swMips[i].mem;
+        swMipCount = swMipLast = 0;
+    }
 
 
 // Shader: the FFP has none
@@ -100,7 +161,7 @@ namespace GAPI {
         void generateMipMap() {}
 
         void update(void *data) {
-            memcpy(memory, data, width * height * 4);
+            ra::copy(memory, data, width * height * 4);
         }
 
         void bind(int sampler) {
@@ -176,22 +237,6 @@ namespace GAPI {
     bool    rotate90 = false;             // the 3DS's; named by shared code
     const ColorSW *swLastColor = NULL;    // the last frame drawn (flush), and its pitch
     int     swLastPitch = 0;
-
-    template <typename T>
-    inline T* grow(T *&a, int &cap, int need) {
-        if (need > cap) {
-            int n = cap ? cap * 2 : 1024;
-            while (n < need) n *= 2;
-            T *b = new T[n];
-            if (a) {
-                memcpy(b, a, sizeof(T) * cap);
-                delete[] a;
-            }
-            a = b;
-            cap = n;
-        }
-        return a;
-    }
 
 // ---- the light (shaders/compose.glsl) ------------------------------------------------
     // THE LIGHT, as the game's GL shaders compute it (without shadows), per vertex: a
@@ -308,7 +353,7 @@ namespace GAPI {
         ra::Blend     blend;
         uint8         flags;
         const void    *tex;
-        const uint32  *lit;
+        uint16        tint[3];
         uint16        tw, th;
         bool          warp;
         short4        clip;
@@ -462,9 +507,9 @@ namespace GAPI {
         t.mode  = d.mode;
         t.blend = d.blend;
         t.flags = d.flags;
-        t.flat  = flat;
+        t.flat  = swPaletteColor[flat];
+        t.tint[0] = d.tint[0];  t.tint[1] = d.tint[1];  t.tint[2] = d.tint[2];
         t.tex   = d.tex;
-        t.lit   = d.lit;
         t.tw    = d.tw;
         t.th    = d.th;
         const float inv = 1.0f / det;
@@ -661,6 +706,10 @@ namespace GAPI {
 
 // ---- the frame: drawn ---------------------------------------------------------------
     ra::Cmd *frameCmds = NULL;  int frameCmdCount = 0, frameCmdCap = 0;
+    // THE BINS: each band's commands (their indices, in order), band b's from
+    // frameBinStart[b] to frameBinStart[b + 1]
+    int     *frameBin  = NULL;  int frameBinCap = 0;
+    int     *frameBinStart = NULL;  int frameBinStartCap = 0;
 
     // The steps' shared state: the next draw to prepare; the frame to draw
     struct Flush {
@@ -690,7 +739,38 @@ namespace GAPI {
         const int y0 = part * fl.frame.band_rows;
         int y1 = y0 + fl.frame.band_rows;
         if (y1 > fl.frame.height) y1 = fl.frame.height;
-        if (y0 < y1) ra::draw_band(fl.frame, y0, y1, worker);
+        if (y0 < y1) ra::draw_band(fl.frame, part, y0, y1, worker);
+    }
+
+    // Each command into the bins of the bands it touches (a clear into all), in order
+    void binCommands(int bands) {
+        grow(frameBinStart, frameBinStartCap, bands + 1);
+        int *start = frameBinStart;
+        memset(start, 0, sizeof(int) * (bands + 1));
+        auto range = [&](const ra::Cmd &c, int &b0, int &b1) {
+            if (c.kind != ra::C_TRI) { b0 = 0; b1 = bands - 1; return; }
+            const ra::Tri &t = *c.tri;
+            const int ylo = max(int(t.y0), int(t.cy0)), yhi = min(int(t.y1), int(t.cy1));
+            if (ylo >= yhi) { b0 = 1; b1 = 0; return; }
+            b0 = ylo / kBandRows;
+            b1 = min(bands - 1, (yhi - 1) / kBandRows);
+        };
+        for (int i = 0; i < frameCmdCount; i++) {
+            int b0, b1;
+            range(frameCmds[i], b0, b1);
+            for (int b = b0; b <= b1; b++) start[b + 1]++;
+        }
+        for (int b = 0; b < bands; b++) start[b + 1] += start[b];
+        grow(frameBin, frameBinCap, start[bands] + 1);
+        // each band's next place
+        int *cur = new int[bands];
+        memcpy(cur, start, sizeof(int) * bands);
+        for (int i = 0; i < frameCmdCount; i++) {
+            int b0, b1;
+            range(frameCmds[i], b0, b1);
+            for (int b = b0; b <= b1; b++) frameBin[cur[b]++] = i;
+        }
+        delete[] cur;
     }
 
     void scratch() {
@@ -716,6 +796,51 @@ namespace GAPI {
     // What the frame was, every 300 frames: draws by mode and what became of them,
     // and the time of each step.
     struct Stats { int frames, dips[4]; uint64 recordUs, prepareUs, rasterUs, frameStart; } stats;
+
+    // THE REPLAY (the `replay` setting: N): the Nth frame drawn again on this thread
+    // alone, whole and in parts -- what its pixels, its rows and its bands cost.
+    void replay(Flush &fl) {
+        static int at = -1;
+        if (at < 0) at = plat_setting("replay", 0);
+        if (!at || stats.frames + 1 != at) return;
+        static const char *what[3] = { "all of it", "no spans", "no triangles" };
+        char line[160];
+        memset(ra::g_hist, 0, sizeof(ra::g_hist));
+        for (int b = 0; b < fl.bands; b++) drawBand(&fl, b, 0);
+        snprintf(line, sizeof(line), "gapi: replay, a triangle's pixels in a band: 1 %u, 2-3 %u, 4-7 %u, 8-15 %u, 16-31 %u, 32-63 %u, 64-127 %u, 128-255 %u, 256-511 %u, 512+ %u",
+                 ra::g_hist[0], ra::g_hist[1], ra::g_hist[2], ra::g_hist[3], ra::g_hist[4], ra::g_hist[5], ra::g_hist[6], ra::g_hist[7], ra::g_hist[8], ra::g_hist[10]);
+        plat_log(line);
+        for (int mode = 0; mode < 3; mode++) {
+            ra::g_prof = mode;
+            const int reps = 20;
+            const uint64 t0 = plat_time_us();
+            for (int r = 0; r < reps; r++)
+                for (int b = 0; b < fl.bands; b++) drawBand(&fl, b, 0);
+            const uint64 us = (plat_time_us() - t0) / reps;
+            snprintf(line, sizeof(line), "gapi: replay, one thread, %s: %d us", what[mode], int(us));
+            plat_log(line);
+        }
+        ra::g_prof = 0;
+        // and whole, without mip-mapping, filtering, or the tiles' texels read
+        static const char *how[3] = { "no mipmaps", "no filtering", "no texel reads" };
+        for (int v = 0; v < 3; v++) {
+            const int mip = ra::g_mip_max;
+            const bool filter = ra::g_filter;
+            if (v == 0) ra::g_mip_max = 0;
+            if (v == 1) ra::g_filter = false;
+            if (v == 2) ra::g_fake_tex = true;
+            const int reps = 20;
+            const uint64 t0 = plat_time_us();
+            for (int r = 0; r < reps; r++)
+                for (int b = 0; b < fl.bands; b++) drawBand(&fl, b, 0);
+            const uint64 us = (plat_time_us() - t0) / reps;
+            ra::g_mip_max = mip;
+            ra::g_filter = filter;
+            ra::g_fake_tex = false;
+            snprintf(line, sizeof(line), "gapi: replay, one thread, %s: %d us", how[v], int(us));
+            plat_log(line);
+        }
+    }
 
     void flush() {
         const uint64 t0 = plat_time_us();
@@ -765,7 +890,9 @@ namespace GAPI {
         }
 
         // DRAWN: bands of 8 rows, many more than threads, so a band of sky does not
-        // leave one idle
+        // leave one idle; each with its own commands
+        fl.bands = (Core::height + kBandRows - 1) / kBandRows;
+        binCommands(fl.bands);
         fl.frame.color  = swColor;
         fl.frame.stride = swPitch;
         fl.frame.scolor = swScratchColor;
@@ -773,11 +900,12 @@ namespace GAPI {
         fl.frame.width  = Core::width;
         fl.frame.height = Core::height;
         fl.frame.cmds   = frameCmds;
-        fl.frame.ncmds  = frameCmdCount;
+        fl.frame.bin    = frameBin;
+        fl.frame.bin_start = frameBinStart;
         fl.frame.band_rows = kBandRows;
-        fl.bands = (Core::height + kBandRows - 1) / kBandRows;
         plat_parallel(drawBand, &fl, fl.bands);
         const uint64 t2 = plat_time_us();
+        replay(fl);
         stats.prepareUs += t1 - t0;
         stats.rasterUs  += t2 - t1;
 
@@ -785,16 +913,12 @@ namespace GAPI {
             int culled = 0, clipped = 0;
             for (int i = 0; i < nw; i++) { culled += workers[i].culled; clipped += workers[i].clipped; }
             char line[240];
-            snprintf(line, sizeof(line), "gapi: last frame: draws tile %d flat %d rgba %d none %d; %d triangles (%d culled, %d clipped), %d commands; "
-                     "a frame: recorded %d us, prepared %d us, drawn %d us",
-                     stats.dips[0], stats.dips[1], stats.dips[2], stats.dips[3], tris, culled, clipped, frameCmdCount,
+            snprintf(line, sizeof(line), "gapi: last frame: draws tile %d flat %d rgba %d none %d; %d triangles (%d culled, %d clipped), %d commands",
+                     stats.dips[0], stats.dips[1], stats.dips[2], stats.dips[3], tris, culled, clipped, frameCmdCount);
+            plat_log(line);
+            snprintf(line, sizeof(line), "gapi: a frame: recorded %d us, prepared %d us, drawn %d us",
                      int(stats.recordUs / 300), int(stats.prepareUs / 300), int(stats.rasterUs / 300));
             plat_log(line);
-            snprintf(line, sizeof(line), "gapi: a frame: %d rows of triangles, %d spans, %d pixels covered (%.2f a screen pixel)",
-                     int(ra::g_rows / 300), int(ra::g_spans / 300), int(ra::g_span_px / 300),
-                     double(ra::g_span_px) / 300.0 / double(Core::width * Core::height));
-            plat_log(line);
-            ra::g_rows = ra::g_spans = ra::g_span_px = 0;
             stats.recordUs = stats.prepareUs = stats.rasterUs = 0;
         }
         memset(stats.dips, 0, sizeof(stats.dips));
@@ -859,17 +983,11 @@ namespace GAPI {
     void init() {
         LOG("Renderer : %s\n", "Hira-V (perspective-correct, depth, RVV, prepared and drawn over the harts)");
         support.texNPOT = true;
-        for (int p = 0; p < 3; p++)
-            for (int s = 0; s < 2; s++) {
-                swLit[p][s] = new uint32[ra::kLevels * 256];
-                memset(swLit[p][s], 0, sizeof(uint32) * ra::kLevels * 256);
-            }
     }
 
     void deinit() {
-        for (int p = 0; p < 3; p++)
-            for (int s = 0; s < 2; s++)
-                delete[] swLit[p][s];
+        freeMips();
+        delete[] swMips;
         for (int i = 0; i < swScratchCount; i++) {
             delete[] swScratchColor[i];
             delete[] swScratchDepth[i];
@@ -888,6 +1006,8 @@ namespace GAPI {
         delete[] frameVerts;
         delete[] frameIdx;
         delete[] frameCmds;
+        delete[] frameBin;
+        delete[] frameBinStart;
     }
 
     void resize() {
@@ -984,7 +1104,7 @@ namespace GAPI {
             d.tex  = NULL;
         } else if (curTile) {
             d.mode = ra::TILE;
-            d.tex  = curTile->index;
+            d.tex  = mipOf(curTile);
         } else if (tex && tex->memory && !(tex->opt & OPT_PROXY)) {
             d.mode = ra::RGBA;
             d.tex  = tex->memory;
@@ -993,8 +1113,11 @@ namespace GAPI {
             return;
         }
         stats.dips[d.mode]++;
-        // the lit palette: the room's palette (setPalette), shaded or not (setShading)
-        d.lit  = swLit[swPalette == swPaletteWater ? 1 : swPalette == swPaletteGray ? 2 : 0][swShading ? 1 : 0];
+        // the room's palette (setPalette): a water room's, the colours tinted as the
+        // GL path's (150, 230, 230 of 256)
+        const bool water = swPalette == swPaletteWater && d.mode != ra::RGBA;
+        d.tint[0] = water ? 150 : 256;
+        d.tint[1] = d.tint[2] = water ? 230 : 256;
         d.tw   = d.mode == ra::RGBA ? uint16(tex->width)  : 256;
         d.th   = d.mode == ra::RGBA ? uint16(tex->height) : 256;
         switch (blendMode) {
@@ -1005,7 +1128,7 @@ namespace GAPI {
             default               : d.blend = ra::B_NONE;
         }
         d.flags = (depthTest ? ra::F_DEPTH_TEST : 0) | (depthWrite ? ra::F_DEPTH_WRITE : 0) |
-                  (alphaTest ? ra::F_ALPHA_TEST : 0) | (colorWrite ? ra::F_COLOR_WRITE : 0);
+                  (alphaTest ? ra::F_ALPHA_TEST : 0) | (colorWrite ? ra::F_COLOR_WRITE : 0) | (water ? ra::F_TINT : 0);
         d.clip = swClipRect;
         d.warp = false;
 
@@ -1033,8 +1156,8 @@ namespace GAPI {
             // the game rewrites a dynamic mesh between draws: this draw's part, copied
             grow(frameVerts, frameVertCap, frameVertCount + r.vCount);
             grow(frameIdx, frameIdxCap, frameIdxCount + r.iCount);
-            memcpy(frameVerts + frameVertCount, vb, sizeof(Vertex) * r.vCount);
-            memcpy(frameIdx + frameIdxCount, ib, sizeof(Index) * r.iCount);
+            ra::copy(frameVerts + frameVertCount, vb, sizeof(Vertex) * r.vCount);
+            ra::copy(frameIdx + frameIdxCount, ib, sizeof(Index) * r.iCount);
             r.vb = NULL;
             r.ib = NULL;
             r.vOff = frameVertCount;
@@ -1062,23 +1185,8 @@ namespace GAPI {
             swPaletteWater[i] = CONV_COLOR((uint32(p.r) * 150) >> 8, (uint32(p.g) * 230) >> 8, (uint32(p.b) * 230) >> 8);
             swPaletteGray[i]  = CONV_COLOR((i * 57) >> 8, (i * 29) >> 8, (i * 112) >> 8);
         }
-        // the lit palettes: light l (0..255, 128 = 1.0: shade()) is the table's level
-        // l >> 2, at its middle (l = 4 L + 1.5): the palette times l / 128, as the GL
-        // path multiplies the texture by its light
-        const ColorSW *pals[3] = { swPaletteColor, swPaletteWater, swPaletteGray };
-        for (int L = 0; L < ra::kLevels; L++) {
-            const float light = float(L) * 4.0f + 1.5f;
-            const uint32 m = uint32(clamp(light * 2.0f + 0.5f, 0.0f, 1023.0f));     // 8.8: light / 128 * 256
-            for (int p = 0; p < 3; p++)
-                for (int c = 0; c < 256; c++) {
-                    const uint32 src = pals[p][c];
-                    const uint32 r = min(255u, ((src & 0xFF) * m) >> 8);
-                    const uint32 g = min(255u, (((src >> 8) & 0xFF) * m) >> 8);
-                    const uint32 b = min(255u, (((src >> 16) & 0xFF) * m) >> 8);
-                    swLit[p][1][L * 256 + c] = 0xFF000000u | (b << 16) | (g << 8) | r;
-                    swLit[p][0][L * 256 + c] = src;
-                }
-        }
+        // the tiles' colours are this palette's from now on
+        freeMips();
         swPalette = swPaletteColor;
     }
 

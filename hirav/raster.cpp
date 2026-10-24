@@ -4,22 +4,34 @@
 // A triangle, in one band of rows: each row's span from its three edges (pixel
 // centres, top-left rule: a pixel is in when its centre is in, so an edge shared
 // by two triangles gives every pixel to exactly one), clipped to the scissor;
-// along the span the planes give each pixel's 1/w, u/w, v/w, light and colour, so
-// a row needs no set-up of its own and any band can start at any row.
+// at each pixel the planes give its 1/w, u/w, v/w, light and colour, so nothing
+// is carried from one pixel, row or band to the next.
 //
-// THE SPANS. Two kinds are most of every frame, and the vector unit draws them,
-// 32 pixels a step (an m2 group of e32 at VLEN 512):
-//   span_tile_rvv   a tile (or a flat face), opaque but for index 0, depth tested
-//                   and written, no blend -- the rooms and every model
-//   span_rgba_rvv   an RGBA texture times the vertex colour, opaque or alpha
-//                   blended, with or without the depth -- the title's picture and
-//                   the video's frames, full screen, twice a frame
-// The rest -- other blends, colour or depth writes off, a few pixels -- by
-// span_any, which does everything one pixel at a time. A span shorter than
-// kVectorMin goes to the scalar code too: there the vector's set-up costs more
-// than it saves.
+// THE VECTOR UNIT, AS MEASURED (the `bench` setting): its datapath is 256 bits, so
+// an instruction on an m2 group of e32 (32 lanes at VLEN 512) takes 4 cycles,
+// chained to the one before it at no more cost; a gather costs 2.2 cycles an
+// element, a scatter 6.8, a load or store of 32 in a row 6 or 7 in all. So a
+// step of the pipeline costs its instructions, four cycles each, and its gathers
+// -- whether it has 32 pixels or one. Hence:
 //
-// Measured on the Blackhole (the `bench` setting), the tile span: see bench().
+// THE PIXELS OF A TRIANGLE IN A BAND, ALL AT ONCE. Not row by row (a row of a
+// triangle is ~25 pixels, and most steps would be part-empty): every pixel the
+// triangle covers in the band goes into a LIST (its x and row, one word), with its
+// colour and depth copied in from the band's rows (a run at a time, loads and
+// stores in a row); the pipeline runs over the list 32 pixels a step; the results
+// go back. A triangle with fewer than kVectorMin pixels in the band is drawn by the
+// scalar code, pixel() -- the same steps, one pixel at a time.
+//
+// AND AS FEW INSTRUCTIONS AS WILL DO: the bilinear blend a byte at a time (four
+// 7-bit weights, widening multiply-adds); a tile's texels in pairs (two gathers a
+// sample); a hole's colour its neighbours' (no fix-up at the edges: the alpha is
+// filtered and tested); a texel's place and fraction from one conversion to fixed
+// point; 1/w from the 7-bit estimate and one Newton step. A filtered, mip-mapped
+// tile's pixel is ~23 cycles on a long row (bench()), against ~36 before.
+//
+// THE MIP LEVEL is the texture's rate of change at a pixel, the largest of du/dx,
+// dv/dx, du/dy, dv/dy in texels (GL's), rounded to a level -- one for a triangle in
+// a band, from the middle of it (draw_tri()).
 #include "raster.h"
 #include "plat.h"
 #include <string.h>
@@ -32,26 +44,72 @@ namespace ra {
 
 bool g_vector = true;
 bool g_filter = true;
-uint64_t g_spans = 0, g_span_px = 0, g_rows = 0;
+int g_mip_max = 4;
+int g_prof = 0;
+bool g_fake_tex = false;
+uint32_t g_hist[11];
 
 namespace {
 
-constexpr int kVectorMin = 6;
-// ceil, inline (the X280 has no instruction for it, and the call was the row's cost)
-inline int ceil_i(float f) { const int i = int(f); return i + (f > float(i)); }
+constexpr int kVectorMin = 4;             // pixels of a triangle in a band, at least, for the vector unit
+int vector_min = kVectorMin;              // (the benchmark's to change)
+constexpr int kStep = 32;                 // pixels a step of the vector pipeline
+constexpr int kList = 512;                // pixels listed before the pipeline runs over them
 
+// ceil and floor, inline (the X280 has no instruction for them, and a call costs more)
+inline int ceil_i(float f) { const int i = int(f); return i + (f > float(i)); }
+inline int floor_i(float f) { const int i = int(f); return i - (f < float(i)); }
 inline uint32_t clamp255(uint32_t v) { return v > 255 ? 255 : v; }
 inline float at(const Plane &p, float x, float y) { return p.a + p.bx * x + p.by * y; }
-inline int to_int(float f) { return int(f); }                    // toward zero: the texel wraps below
 inline uint32_t to_u8(float f) { return f <= 0.0f ? 0u : f >= 255.0f ? 255u : uint32_t(f); }
 
-// The ordered dither added to the light (0..255) before its top 6 bits pick a
-// level: 2 x 2, by the pixel's parity. dither(x, y) in 0..3.
-inline uint32_t dither(int x, int y) { return ((y & 1) << 1 | (x & 1)) * 3 & 3; }    // 0, 3, 2, 1
-inline uint32_t level(float l, int x, int y)
+// THE MIP LEVEL at a pixel: log2 of the texture's largest rate of change there (in
+// texels a pixel), rounded: level k for rho^2 in [2^(2k-1), 2^(2k+1)), read off
+// rho^2's exponent. u = U / D (D: 1/w, or the warp's own divisor), so
+// du/dx = (U_x - u D_x) / D.
+int mip_level(const Tri &t, float fx, float fy)
 {
-	const uint32_t v = (to_u8(l) + dither(x, y)) >> 2;
-	return v > uint32_t(kLevels - 1) ? uint32_t(kLevels - 1) : v;
+	if (t.mode != TILE || g_mip_max <= 0) return 0;
+	const bool warp = t.flags & F_WARP;
+	const Plane &pu = warp ? t.qu : t.iw, &pv = warp ? t.qv : t.iw;
+	const float Du = at(pu, fx, fy), Dv = at(pv, fx, fy);
+	if (Du <= 0.0f || Dv <= 0.0f) return 0;
+	const float wu = 1.0f / Du, wv = 1.0f / Dv;
+	const float u = at(t.uw, fx, fy) * wu, v = at(t.vw, fx, fy) * wv;
+	const float dudx = (t.uw.bx - u * pu.bx) * wu, dudy = (t.uw.by - u * pu.by) * wu;
+	const float dvdx = (t.vw.bx - v * pv.bx) * wv, dvdy = (t.vw.by - v * pv.by) * wv;
+	const float ax = dudx * dudx + dvdx * dvdx, ay = dudy * dudy + dvdy * dvdy;
+	union { float f; uint32_t u; } b = { ax > ay ? ax : ay };
+	const int k = (int((b.u >> 23) & 0xFF) - 126) >> 1;
+	return k <= 0 ? 0 : k > g_mip_max ? g_mip_max : k;
+}
+
+// The four texels around a sample blended a byte at a time: weights of 7 bits
+// (fu, fv in 0..127 toward the right and the lower), their sum 128
+inline uint32_t bilin(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t fu, uint32_t fv)
+{
+	const uint32_t gu = 128 - fu, gv = 128 - fv;
+	const uint32_t w00 = (gu * gv) >> 7, w10 = (fu * gv) >> 7, w01 = (gu * fv) >> 7, w11 = 128 - w00 - w10 - w01;
+	uint32_t o = 0;
+	for (int s = 0; s < 32; s += 8)
+		o |= ((((c00 >> s) & 0xFF) * w00 + ((c10 >> s) & 0xFF) * w10 + ((c01 >> s) & 0xFF) * w01 + ((c11 >> s) & 0xFF) * w11) >> 7) << s;
+	return o;
+}
+
+// a toward b by f/128 a byte at a time, f in 0..128
+inline uint32_t lerp_b(uint32_t a, uint32_t b, uint32_t f)
+{
+	uint32_t o = 0;
+	for (int s = 0; s < 32; s += 8)
+		o |= ((((a >> s) & 0xFF) * (128 - f) + ((b >> s) & 0xFF) * f) >> 7) << s;
+	return o;
+}
+
+// a + (b - a) x f / 256 on all four channels, two at a time (0x00FF00FF)
+inline uint32_t lerp4(uint32_t a, uint32_t b, uint32_t f)
+{
+	const uint32_t g = 256 - f, M = 0x00FF00FFu;
+	return ((((a & M) * g + (b & M) * f) >> 8) & M) | ((((a >> 8) & M) * g + ((b >> 8) & M) * f) & ~M);
 }
 
 // c times the colour (0..255 each) per channel, alpha too: (c * (k + 1)) >> 8,
@@ -63,29 +121,21 @@ inline uint32_t modulate(uint32_t c, uint32_t r, uint32_t g, uint32_t b, uint32_
 	return (ca << 24) | (cb << 16) | (cg << 8) | cr;
 }
 
-// c mixed toward the fog: c x f + fog x (256 - f), >> 8, f in 0..256
-inline uint32_t fogged(uint32_t c, uint32_t fog, uint32_t f)
+// c lit: each channel x its light / 128, at most 255 (the alpha x 1)
+inline uint32_t lit(const Tri &t, uint32_t c, uint32_t l)
 {
-	const uint32_t g = 256 - f;
+	uint32_t m[3] = { l, l, l };
+	if (t.flags & F_TINT)
+		for (int i = 0; i < 3; ++i) m[i] = (l * t.tint[i]) >> 8;
 	uint32_t o = c & 0xFF000000u;
-	for (int s = 0; s < 24; s += 8)
-		o |= ((((c >> s) & 0xFF) * f + ((fog >> s) & 0xFF) * g) >> 8) << s;
+	for (int i = 0; i < 3; ++i) o |= clamp255((((c >> (8 * i)) & 0xFF) * m[i]) >> 7) << (8 * i);
 	return o;
 }
-inline uint32_t fog_of(float f) { return f <= 0.0f ? 0u : f >= 256.0f ? 256u : uint32_t(f); }
 
-// a + (b - a) x f / 256 on all four channels, two at a time (0x00FF00FF)
-inline uint32_t lerp4(uint32_t a, uint32_t b, uint32_t f)
-{
-	const uint32_t g = 256 - f, M = 0x00FF00FFu;
-	return ((((a & M) * g + (b & M) * f) >> 8) & M) | ((((a >> 8) & M) * g + ((b >> 8) & M) * f) & ~M);
-}
-inline uint32_t bilerp(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t fu, uint32_t fv)
-{
-	return lerp4(lerp4(c00, c10, fu), lerp4(c01, c11, fu), fv);
-}
+// how much of the picture the fog leaves, 0..128
+inline uint32_t fog_of(float f) { return f <= 0.0f ? 0u : f >= 256.0f ? 128u : uint32_t(f) >> 1; }
 
-// src over dst by the blend; `a` the source's alpha, 0..255
+// src over dst by the blend; `a` the source's alpha, 0..255; opaque
 inline uint32_t blend(Blend mode, uint32_t src, uint32_t dst, uint32_t a)
 {
 	uint32_t o = 0;
@@ -93,9 +143,7 @@ inline uint32_t blend(Blend mode, uint32_t src, uint32_t dst, uint32_t a)
 	{
 	case B_NONE: return src;
 	case B_ALPHA:
-		for (int s = 0; s < 24; s += 8)
-			o |= ((((src >> s) & 0xFF) * (a + 1) + ((dst >> s) & 0xFF) * (256 - a - 1)) >> 8) << s;
-		break;
+		return 0xFF000000u | lerp4(dst, src, a + 1);
 	case B_ADD:
 		for (int s = 0; s < 24; s += 8)
 			o |= clamp255(((src >> s) & 0xFF) + ((dst >> s) & 0xFF)) << s;
@@ -106,484 +154,702 @@ inline uint32_t blend(Blend mode, uint32_t src, uint32_t dst, uint32_t a)
 		break;
 	case B_PREMULT:
 		for (int s = 0; s < 24; s += 8)
-			o |= clamp255(((src >> s) & 0xFF) + ((((dst >> s) & 0xFF) * (256 - a - 1)) >> 8)) << s;
+			o |= clamp255(((src >> s) & 0xFF) + ((((dst >> s) & 0xFF) * (255 - a)) >> 8)) << s;
 		break;
 	}
 	return 0xFF000000u | o;
 }
 
 // ---------------------------------------------------------------------------
-//  The general span: every mode, every blend, a pixel at a time
+//  One pixel, by the scalar code: what the vector pipeline does, as it does it
 // ---------------------------------------------------------------------------
-void span_any(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x1)
+void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 {
-	const float fy = float(y);
-	const bool dtest = t.flags & F_DEPTH_TEST, dwrite = t.flags & F_DEPTH_WRITE;
-	const bool atest = t.flags & F_ALPHA_TEST, cwrite = t.flags & F_COLOR_WRITE;
-	const bool warp = t.flags & F_WARP;
-	const uint8_t *tile = static_cast<const uint8_t *>(t.tex);
-	const uint32_t *rgba = static_cast<const uint32_t *>(t.tex);
-	for (int x = x0; x < x1; ++x)
+	const float fx = float(x), fy = float(y);
+	const float iw = at(t.iw, fx, fy);
+	if ((t.flags & F_DEPTH_TEST) && iw < *dep) return;
+	uint32_t c, alpha = to_u8(at(t.a, fx, fy));
+	if (t.mode != FLAT)
 	{
-		const float fx = float(x);
-		const float iw = at(t.iw, fx, fy);
-		if (dtest && iw < dep[x]) continue;
-		uint32_t c;
-		const uint32_t alpha = to_u8(at(t.a, fx, fy));
-		if (t.mode == FLAT)
-			c = t.lit[level(at(t.l, fx, fy), x, y) << 8 | t.flat];
+		// the texture's (u, v) in texels: perspective-correct, or warped
+		float uf, vf;
+		if (t.flags & F_WARP) { uf = at(t.uw, fx, fy) / at(t.qu, fx, fy); vf = at(t.vw, fx, fy) / at(t.qv, fx, fy); }
+		else { const float w = 1.0f / iw; uf = at(t.uw, fx, fy) * w; vf = at(t.vw, fx, fy) * w; }
+		// in fixed point, 7 bits of fraction; for filtering, from the texel centres
+		const float k = 128.0f / float(1 << level), h = g_filter ? 64.0f : 0.0f;
+		const int iu = floor_i(uf * k - h), iv = floor_i(vf * k - h);
+		const int u0 = iu >> 7, v0 = iv >> 7;
+		const uint32_t fu = uint32_t(iu & 127), fv = uint32_t(iv & 127);
+		if (t.mode == RGBA)
+		{
+			const uint32_t *rgba = static_cast<const uint32_t *>(t.tex);
+			auto texel = [&](int tu, int tv) {
+				tu = tu < 0 ? 0 : tu >= t.tw ? t.tw - 1 : tu;
+				tv = tv < 0 ? 0 : tv >= t.th ? t.th - 1 : tv;
+				return rgba[tv * t.tw + tu];
+			};
+			const uint32_t tc = g_filter ? bilin(texel(u0, v0), texel(u0 + 1, v0), texel(u0, v0 + 1), texel(u0 + 1, v0 + 1), fu, fv)
+			                             : texel(u0, v0);
+			c = modulate(tc, to_u8(at(t.r, fx, fy)), to_u8(at(t.g, fx, fy)), to_u8(at(t.b, fx, fy)), alpha);
+			if ((t.flags & F_ALPHA_TEST) && (c >> 24) < 128) return;
+			alpha = c >> 24;
+		}
 		else
 		{
-			float uf, vf;
-			if (warp) { uf = at(t.uw, fx, fy) / at(t.qu, fx, fy); vf = at(t.vw, fx, fy) / at(t.qv, fx, fy); }
-			else { const float w = 1.0f / iw; uf = at(t.uw, fx, fy) * w; vf = at(t.vw, fx, fy) * w; }
-			const int u = to_int(uf), v = to_int(vf);
-			if (t.mode == TILE && g_filter)
+			const uint64_t *lv = static_cast<const Mip *>(t.tex)->level[level];
+			const int sh = 8 - level, msk = (256 >> level) - 1;
+			const uint64_t top = lv[((v0 & msk) << sh) | (u0 & msk)];
+			if (g_filter)
 			{
-				// bilinear, as span_tile_rvv: the nearest decides the hole
-				const float su = uf - 0.5f, sv = vf - 0.5f;
-				const int u0 = int(__builtin_floorf(su)), v0 = int(__builtin_floorf(sv));
-				const uint32_t fu = uint32_t((su - float(u0)) * 256.0f), fv = uint32_t((sv - float(v0)) * 256.0f);
-				const int ua = u0 & 255, ub = (u0 + 1) & 255, va = (v0 & 255) << 8, vb = ((v0 + 1) & 255) << 8;
-				uint32_t i00 = tile[va | ua], i10 = tile[va | ub], i01 = tile[vb | ua], i11 = tile[vb | ub];
-				const uint32_t n = fv >= 128 ? (fu >= 128 ? i11 : i01) : (fu >= 128 ? i10 : i00);
-				if (!n) continue;
-				if (!i00) i00 = n;
-				if (!i10) i10 = n;
-				if (!i01) i01 = n;
-				if (!i11) i11 = n;
-				const uint32_t lv = level(at(t.l, fx, fy), x, y) << 8;
-				c = bilerp(t.lit[lv | i00], t.lit[lv | i10], t.lit[lv | i01], t.lit[lv | i11], fu, fv);
-			}
-			else if (t.mode == TILE)
-			{
-				const uint8_t i = tile[((v & 255) << 8) | (u & 255)];
-				if (!i) continue;                                   // the tile's hole
-				c = t.lit[level(at(t.l, fx, fy), x, y) << 8 | i];
+				const uint64_t bot = lv[(((v0 & msk) + 1) << sh) | (u0 & msk)];      // (the level's last row is its first again)
+				c = bilin(uint32_t(top), uint32_t(top >> 32), uint32_t(bot), uint32_t(bot >> 32), fu, fv);
 			}
 			else
-			{
-				auto texel = [&](int tu, int tv) {
-					tu = tu < 0 ? 0 : tu >= t.tw ? t.tw - 1 : tu;
-					tv = tv < 0 ? 0 : tv >= t.th ? t.th - 1 : tv;
-					return rgba[tv * t.tw + tu];
-				};
-				uint32_t tc;
-				if (g_filter)
-				{
-					const float su = uf - 0.5f, sv = vf - 0.5f;
-					const int u0 = int(__builtin_floorf(su)), v0 = int(__builtin_floorf(sv));
-					const uint32_t fu = uint32_t((su - float(u0)) * 256.0f), fv = uint32_t((sv - float(v0)) * 256.0f);
-					tc = bilerp(texel(u0, v0), texel(u0 + 1, v0), texel(u0, v0 + 1), texel(u0 + 1, v0 + 1), fu, fv);
-				}
-				else
-					tc = texel(u, v);
-				c = modulate(tc, to_u8(at(t.r, fx, fy)), to_u8(at(t.g, fx, fy)), to_u8(at(t.b, fx, fy)), alpha);
-				if (atest && (c >> 24) < 128) continue;
-			}
+				c = uint32_t(top);
+			if ((c >> 24) < 128) return;                        // the tile's hole
 		}
-		if (t.flags & F_FOG) c = fogged(c, t.fog, fog_of(at(t.f, fx, fy)));
-		if (cwrite) col[x] = blend(t.blend, c, col[x], t.mode == RGBA ? c >> 24 : alpha);
-		if (dwrite) dep[x] = iw;
 	}
+	else
+		c = t.flat;
+	if (t.mode != RGBA) c = lit(t, c, to_u8(at(t.l, fx, fy))) | 0xFF000000u;
+	if (t.flags & F_FOG) c = lerp_b(t.fog, c, fog_of(at(t.f, fx, fy)));
+	if (t.flags & F_COLOR_WRITE) *col = blend(t.blend, c, *col, alpha);
+	if (t.flags & F_DEPTH_WRITE) *dep = iw;
 }
 
 #if defined(__riscv_vector)
 // ---------------------------------------------------------------------------
-//  The vector spans
+//  The vector pipeline
 // ---------------------------------------------------------------------------
-// A plane along a span, a lane a pixel: base + bx * lane
-inline vfloat32m2_t vplane(float base, float bx, vfloat32m2_t lane, size_t vl)
+typedef vfloat32m2_t vf;
+typedef vuint32m2_t vu;
+typedef vint32m2_t vi;
+typedef vbool16_t vm;
+
+// the bytes of a step (4 a pixel) as a vector of them, and back
+inline vuint8m2_t bytes(vu v) { return __riscv_vreinterpret_v_u32m2_u8m2(v); }
+inline vu words(vuint8m2_t v) { return __riscv_vreinterpret_v_u8m2_u32m2(v); }
+// a value 0..255 a lane into each of its four bytes
+inline vu rep4(vu v, size_t vl) { return __riscv_vmul_vx_u32m2(v, 0x01010101u, vl); }
+
+inline vu vclamp_u8(vf f, size_t vl)
 {
-	return __riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(base, vl), bx, lane, vl);
+	return __riscv_vfcvt_rtz_xu_f_v_u32m2(__riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(f, 0.0f, vl), 255.0f, vl), vl);
 }
 
-// 1/x: the 7-bit estimate and two Newton steps, ~21 bits -- far below a texel
-// at 256, and a fraction of a divide's time
-inline vfloat32m2_t vrecip(vfloat32m2_t x, size_t vl)
+// bilin(), in lanes: the weights, each in all four bytes, and three multiply-adds
+// on bytes widened to 16 bits
+inline vu vbilin(vu c00, vu c10, vu c01, vu c11, vu fu, vu fv, size_t vl)
 {
-	vfloat32m2_t w = __riscv_vfrec7_v_f32m2(x, vl);
-	w = __riscv_vfmul_vv_f32m2(w, __riscv_vfnmsac_vv_f32m2(__riscv_vfmv_v_f_f32m2(2.0f, vl), x, w, vl), vl);
-	return __riscv_vfmul_vv_f32m2(w, __riscv_vfnmsac_vv_f32m2(__riscv_vfmv_v_f_f32m2(2.0f, vl), x, w, vl), vl);
+	const vu gu = __riscv_vrsub_vx_u32m2(fu, 128, vl), gv = __riscv_vrsub_vx_u32m2(fv, 128, vl);
+	const vu w00 = __riscv_vsrl_vx_u32m2(__riscv_vmul_vv_u32m2(gu, gv, vl), 7, vl);
+	const vu w10 = __riscv_vsrl_vx_u32m2(__riscv_vmul_vv_u32m2(fu, gv, vl), 7, vl);
+	const vu w01 = __riscv_vsrl_vx_u32m2(__riscv_vmul_vv_u32m2(gu, fv, vl), 7, vl);
+	const vu w11 = __riscv_vrsub_vx_u32m2(__riscv_vadd_vv_u32m2(__riscv_vadd_vv_u32m2(w00, w10, vl), w01, vl), 128, vl);
+	const size_t vb = vl * 4;
+	vuint16m4_t acc = __riscv_vwmulu_vv_u16m4(bytes(c00), bytes(rep4(w00, vl)), vb);
+	acc = __riscv_vwmaccu_vv_u16m4(acc, bytes(c10), bytes(rep4(w10, vl)), vb);
+	acc = __riscv_vwmaccu_vv_u16m4(acc, bytes(c01), bytes(rep4(w01, vl)), vb);
+	acc = __riscv_vwmaccu_vv_u16m4(acc, bytes(c11), bytes(rep4(w11, vl)), vb);
+	return words(__riscv_vnsrl_wx_u8m2(acc, 7, vb));
 }
 
-// The texture's (u, v) at each lane, in texels, perspective-correct (or warped)
-inline void vtexel_f(const Tri &t, float uw0, float vw0, float qu0, float qv0, vfloat32m2_t iw, vfloat32m2_t lane,
-                     size_t vl, vfloat32m2_t &u, vfloat32m2_t &v)
+// lerp_b(), in lanes: a toward b by f/128 (f 0..128)
+inline vu vlerp_b(vu a, vu b, vu f, size_t vl)
 {
-	const vfloat32m2_t uw = vplane(uw0, t.uw.bx, lane, vl), vw = vplane(vw0, t.vw.bx, lane, vl);
-	if (t.flags & F_WARP)
-	{
-		u = __riscv_vfmul_vv_f32m2(uw, vrecip(vplane(qu0, t.qu.bx, lane, vl), vl), vl);
-		v = __riscv_vfmul_vv_f32m2(vw, vrecip(vplane(qv0, t.qv.bx, lane, vl), vl), vl);
-	}
-	else
-	{
-		const vfloat32m2_t w = vrecip(iw, vl);
-		u = __riscv_vfmul_vv_f32m2(uw, w, vl);
-		v = __riscv_vfmul_vv_f32m2(vw, w, vl);
-	}
+	const size_t vb = vl * 4;
+	const vuint16m4_t acc = __riscv_vwmaccu_vv_u16m4(__riscv_vwmulu_vv_u16m4(bytes(a), bytes(rep4(__riscv_vrsub_vx_u32m2(f, 128, vl), vl)), vb),
+	                                                 bytes(b), bytes(rep4(f, vl)), vb);
+	return words(__riscv_vnsrl_wx_u8m2(acc, 7, vb));
 }
 
-// ...as the texel it falls in (toward zero, as the scalar code)
-inline void vtexel(const Tri &t, float uw0, float vw0, float qu0, float qv0, vfloat32m2_t iw, vfloat32m2_t lane,
-                   size_t vl, vint32m2_t &u, vint32m2_t &v)
-{
-	vfloat32m2_t uf, vf;
-	vtexel_f(t, uw0, vw0, qu0, qv0, iw, lane, vl, uf, vf);
-	u = __riscv_vfcvt_rtz_x_f_v_i32m2(uf, vl);
-	v = __riscv_vfcvt_rtz_x_f_v_i32m2(vf, vl);
-}
-
-// BILINEAR: the four texels around a sample at (u, v) (texel centres at +0.5) and
-// its fractions 0..256 toward the right and the lower ones
-inline void vbilin(vfloat32m2_t u, vfloat32m2_t v, size_t vl, vint32m2_t &u0, vint32m2_t &v0, vuint32m2_t &fu, vuint32m2_t &fv)
-{
-	const vfloat32m2_t su = __riscv_vfsub_vf_f32m2(u, 0.5f, vl), sv = __riscv_vfsub_vf_f32m2(v, 0.5f, vl);
-	u0 = __riscv_vfcvt_x_f_v_i32m2_rm(su, __RISCV_FRM_RDN, vl);
-	v0 = __riscv_vfcvt_x_f_v_i32m2_rm(sv, __RISCV_FRM_RDN, vl);
-	const vfloat32m2_t du = __riscv_vfsub_vv_f32m2(su, __riscv_vfcvt_f_x_v_f32m2(u0, vl), vl);
-	const vfloat32m2_t dv = __riscv_vfsub_vv_f32m2(sv, __riscv_vfcvt_f_x_v_f32m2(v0, vl), vl);
-	fu = __riscv_vminu_vx_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(__riscv_vfmul_vf_f32m2(du, 256.0f, vl), vl), 256, vl);
-	fv = __riscv_vminu_vx_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(__riscv_vfmul_vf_f32m2(dv, 256.0f, vl), vl), 256, vl);
-}
-
-// a + (b - a) x f / 256 on all four channels at once, a pair of them a multiply
-// (0x00FF00FF: each in 16 bits, its products below 65536)
-inline vuint32m2_t vlerp4(vuint32m2_t a, vuint32m2_t b, vuint32m2_t f, vuint32m2_t g, size_t vl)
+// a + (b - a) x f / 256 on all four channels at once (lerp4()); g = 256 - f
+inline vu vlerp4(vu a, vu b, vu f, vu g, size_t vl)
 {
 	const uint32_t M = 0x00FF00FFu;
-	const vuint32m2_t rb = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(__riscv_vmacc_vv_u32m2(
+	const vu rb = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(__riscv_vmacc_vv_u32m2(
 		__riscv_vmul_vv_u32m2(__riscv_vand_vx_u32m2(a, M, vl), g, vl), __riscv_vand_vx_u32m2(b, M, vl), f, vl), 8, vl), M, vl);
-	const vuint32m2_t ga = __riscv_vand_vx_u32m2(__riscv_vmacc_vv_u32m2(
+	const vu ga = __riscv_vand_vx_u32m2(__riscv_vmacc_vv_u32m2(
 		__riscv_vmul_vv_u32m2(__riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(a, 8, vl), M, vl), g, vl),
 		__riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(b, 8, vl), M, vl), f, vl), ~M, vl);
 	return __riscv_vor_vv_u32m2(rb, ga, vl);
 }
 
-// The four corners blended: (c00, c10) and (c01, c11) along u, then along v
-inline vuint32m2_t vbilerp(vuint32m2_t c00, vuint32m2_t c10, vuint32m2_t c01, vuint32m2_t c11, vuint32m2_t fu, vuint32m2_t fv, size_t vl)
+// c lit (lit()): each byte times its multiplier (m: a byte each, 128 = 1.0) / 128,
+// at most 255 -- widened, then narrowed with saturation
+inline vu vlit(vu c, vu m, size_t vl)
 {
-	const vuint32m2_t gu = __riscv_vrsub_vx_u32m2(fu, 256, vl), gv = __riscv_vrsub_vx_u32m2(fv, 256, vl);
-	return vlerp4(vlerp4(c00, c10, fu, gu, vl), vlerp4(c01, c11, fu, gu, vl), fv, gv, vl);
+	const vuint16m4_t w = __riscv_vwmulu_vv_u16m4(bytes(c), bytes(m), vl * 4);
+	return words(__riscv_vnclipu_wx_u8m2(w, 7, __RISCV_VXRM_RDN, vl * 4));
 }
 
-// The fog (F_FOG): c x f + fog x (256 - f), >> 8, the factor a plane over the span
-inline vuint32m2_t vfog(const Tri &t, vuint32m2_t c, float f0, vfloat32m2_t lane, size_t vl)
+// The blends (blend(), the same arithmetic), opaque
+inline vu vblend(Blend mode, vu s, vu d, vu a, size_t vl)
 {
-	if (!(t.flags & F_FOG)) return c;
-	const vfloat32m2_t ff = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(f0, t.f.bx, lane, vl), 0.0f, vl), 256.0f, vl);
-	const vuint32m2_t fi = __riscv_vfcvt_rtz_xu_f_v_u32m2(ff, vl), gi = __riscv_vrsub_vx_u32m2(fi, 256, vl);
-	return vlerp4(__riscv_vmv_v_x_u32m2(t.fog, vl), c, fi, gi, vl) ;
-}
-
-// A tile (or a flat face): opaque but for index 0, depth tested and written, no blend.
-void span_tile_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x1)
-{
-	const float fy = float(y), fx0 = float(x0);
-	const uint8_t *tile = static_cast<const uint8_t *>(t.tex);
-	const bool flat = t.mode == FLAT, filter = g_filter && !flat;
-	float iw0 = at(t.iw, fx0, fy), uw0 = at(t.uw, fx0, fy), vw0 = at(t.vw, fx0, fy), l0 = at(t.l, fx0, fy);
-	const bool warp = t.flags & F_WARP, fog = t.flags & F_FOG;
-	float qu0 = warp ? at(t.qu, fx0, fy) : 0.0f, qv0 = warp ? at(t.qv, fx0, fy) : 0.0f;
-	float f0 = fog ? at(t.f, fx0, fy) : 0.0f;
-	const size_t vlmax = __riscv_vsetvlmax_e32m2();
-	const vuint32m2_t id = __riscv_vid_v_u32m2(vlmax);
-	const vfloat32m2_t lane = __riscv_vfcvt_f_xu_v_f32m2(id, vlmax);
-	// this row's dither by the pixel's parity, starting at x0 (dither(): 0, 3 / 2, 1)
-	const uint32_t d_even = dither(0, y), d_odd = dither(1, y);
-	const vbool16_t odd = __riscv_vmsne_vx_u32m2_b16(__riscv_vand_vx_u32m2(id, 1, vlmax), uint32_t(x0 & 1), vlmax);
-	const vuint32m2_t dith = __riscv_vmerge_vxm_u32m2(__riscv_vmv_v_x_u32m2(d_even, vlmax), d_odd, odd, vlmax);
-	int x = x0;
-	while (x < x1)
+	switch (mode)
 	{
-		const size_t vl = __riscv_vsetvl_e32m2(size_t(x1 - x));
-		const vfloat32m2_t iw = vplane(iw0, t.iw.bx, lane, vl);
-		vbool16_t m = __riscv_vmfge_vv_f32m2_b16(iw, __riscv_vle32_v_f32m2(dep + x, vl), vl);
-		// the level: the light (clamped to 0..255) plus the dither, its top 6 bits, << 8
-		const vfloat32m2_t lf = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(l0, t.l.bx, lane, vl), 0.0f, vl), 255.0f, vl);
-		vuint32m2_t lv = __riscv_vsrl_vx_u32m2(__riscv_vadd_vv_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(lf, vl), dith, vl), 2, vl);
-		lv = __riscv_vsll_vx_u32m2(__riscv_vminu_vx_u32m2(lv, kLevels - 1, vl), 8, vl);
-		// a colour from the lit palette: (level << 8 | index) * 4, where the mask says
-		auto lit = [&](vuint32m2_t i, vbool16_t mm) {
-			return __riscv_vluxei32_v_u32m2_m(mm, t.lit, __riscv_vsll_vx_u32m2(__riscv_vor_vv_u32m2(lv, i, vl), 2, vl), vl);
-		};
-		vuint32m2_t c;
-		if (flat)
-			c = lit(__riscv_vmv_v_x_u32m2(t.flat, vl), m);
-		else if (!filter)
-		{
-			vint32m2_t u, v;
-			vtexel(t, uw0, vw0, qu0, qv0, iw, lane, vl, u, v);
-			// the texel's offset, ((v & 255) << 8) | (u & 255); the index, a byte gathered
-			// there (only where the depth passed) and widened
-			const vuint32m2_t off = __riscv_vor_vv_u32m2(
-				__riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(v), 255, vl), 8, vl),
-				__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(u), 255, vl), vl);
-			const vuint32m2_t idx = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, off, vl), vl);
-			m = __riscv_vmand_mm_b16(m, __riscv_vmsne_vx_u32m2_b16(idx, 0, vl), vl);
-			c = lit(idx, m);
-		}
-		else
-		{
-			// BILINEAR: the four texels' indices; the nearest decides the hole (index
-			// 0), and a hole among the other three takes the nearest's colour, so a
-			// sprite's edge is not darkened by the black behind it
-			vfloat32m2_t uf, vf;
-			vtexel_f(t, uw0, vw0, qu0, qv0, iw, lane, vl, uf, vf);
-			vint32m2_t bu0, bv0;
-			vuint32m2_t bfu, bfv;
-			vbilin(uf, vf, vl, bu0, bv0, bfu, bfv);
-			const vuint32m2_t ua = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(bu0), 255, vl);
-			const vuint32m2_t ub = __riscv_vand_vx_u32m2(__riscv_vadd_vx_u32m2(ua, 1, vl), 255, vl);
-			const vuint32m2_t va = __riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(bv0), 255, vl), 8, vl);
-			const vuint32m2_t vb = __riscv_vand_vx_u32m2(__riscv_vadd_vx_u32m2(va, 256, vl), 0xFF00, vl);
-			vuint32m2_t i00 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(va, ua, vl), vl), vl);
-			vuint32m2_t i10 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(va, ub, vl), vl), vl);
-			vuint32m2_t i01 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(vb, ua, vl), vl), vl);
-			vuint32m2_t i11 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(vb, ub, vl), vl), vl);
-			const vbool16_t right = __riscv_vmsgeu_vx_u32m2_b16(bfu, 128, vl), lower = __riscv_vmsgeu_vx_u32m2_b16(bfv, 128, vl);
-			const vuint32m2_t top = __riscv_vmerge_vvm_u32m2(i00, i10, right, vl), bot = __riscv_vmerge_vvm_u32m2(i01, i11, right, vl);
-			const vuint32m2_t nearest = __riscv_vmerge_vvm_u32m2(top, bot, lower, vl);
-			m = __riscv_vmand_mm_b16(m, __riscv_vmsne_vx_u32m2_b16(nearest, 0, vl), vl);
-			i00 = __riscv_vmerge_vvm_u32m2(i00, nearest, __riscv_vmseq_vx_u32m2_b16(i00, 0, vl), vl);
-			i10 = __riscv_vmerge_vvm_u32m2(i10, nearest, __riscv_vmseq_vx_u32m2_b16(i10, 0, vl), vl);
-			i01 = __riscv_vmerge_vvm_u32m2(i01, nearest, __riscv_vmseq_vx_u32m2_b16(i01, 0, vl), vl);
-			i11 = __riscv_vmerge_vvm_u32m2(i11, nearest, __riscv_vmseq_vx_u32m2_b16(i11, 0, vl), vl);
-			c = vbilerp(lit(i00, m), lit(i10, m), lit(i01, m), lit(i11, m), bfu, bfv, vl);
-		}
-		c = vfog(t, c, f0, lane, vl);
-		__riscv_vse32_v_u32m2_m(m, col + x, c, vl);
-		__riscv_vse32_v_f32m2_m(m, dep + x, iw, vl);
-		x += int(vl);
-		const float s = float(vl);
-		iw0 += t.iw.bx * s;  uw0 += t.uw.bx * s;  vw0 += t.vw.bx * s;  l0 += t.l.bx * s;
-		if (warp) { qu0 += t.qu.bx * s;  qv0 += t.qv.bx * s; }
-		if (fog) f0 += t.f.bx * s;
+	case B_NONE: return s;
+	case B_ALPHA:
+		s = vlerp4(d, s, __riscv_vadd_vx_u32m2(a, 1, vl), __riscv_vrsub_vx_u32m2(a, 255, vl), vl);
+		break;
+	case B_ADD:
+		s = words(__riscv_vsaddu_vv_u8m2(bytes(s), bytes(d), vl * 4));
+		break;
+	case B_MULT:
+	{
+		// s x (d + 1) >> 8: s x d + s
+		const vuint16m4_t w = __riscv_vwaddu_wv_u16m4(__riscv_vwmulu_vv_u16m4(bytes(s), bytes(d), vl * 4), bytes(s), vl * 4);
+		s = words(__riscv_vnsrl_wx_u8m2(w, 8, vl * 4));
+		break;
+	}
+	case B_PREMULT:
+	{
+		// s + d x (255 - a) >> 8, at most 255
+		const uint32_t M = 0x00FF00FFu;
+		const vu f = __riscv_vrsub_vx_u32m2(a, 255, vl);
+		const vu rb = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(__riscv_vmul_vv_u32m2(__riscv_vand_vx_u32m2(d, M, vl), f, vl), 8, vl), M, vl);
+		const vu ga = __riscv_vand_vx_u32m2(__riscv_vmul_vv_u32m2(__riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(d, 8, vl), M, vl), f, vl), ~M, vl);
+		s = words(__riscv_vsaddu_vv_u8m2(bytes(s), bytes(__riscv_vor_vv_u32m2(rb, ga, vl)), vl * 4));
+		break;
+	}
+	}
+	return __riscv_vor_vx_u32m2(s, 0xFF000000u, vl);
+}
+
+// A list of a triangle's pixels in a band (x | row << 16, the row from the band's
+// top), and the pixels' colours and depths, copied in from the band's rows and
+// out again a run (a row's part) at a time: in the list's order, the pipeline
+// loads and stores them as they are. Every step is a full one (the last's lanes
+// past the end masked off), so the room for one more.
+struct List {
+	uint32_t px[kList + kStep];
+	uint32_t col[kList + kStep];
+	float dep[kList + kStep];
+	struct Run { int16_t row, x, n, at; } run[kList / 8];
+	int n, runs;
+};
+
+// n words between the band's row and the list, eight registers a step
+inline void move_words(uint32_t *d, const uint32_t *s, int n)
+{
+	for (size_t vl; n > 0; n -= int(vl), d += vl, s += vl)
+	{
+		vl = __riscv_vsetvl_e32m8(size_t(n));
+		__riscv_vse32_v_u32m8(d, __riscv_vle32_v_u32m8(s, vl), vl);
 	}
 }
 
-// Each 8-bit channel of c times k (k + 1 a lane, 32 bits wide): (ch * (k + 1)) >> 8
-inline vuint32m2_t vmul_ch(vuint32m2_t c, int shift, vuint32m2_t k1, size_t vl)
+// THE PIPELINE over a list: every step of 32 pixels, start to end. Nothing in the
+// loop is read by the scalar core from memory: what it needs of the triangle is
+// in registers before it starts (a scalar load waits for the vector unit's stores
+// before it to be done).
+void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 {
-	const vuint32m2_t ch = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(c, size_t(shift), vl), 0xFF, vl);
-	return __riscv_vsrl_vx_u32m2(__riscv_vmul_vv_u32m2(ch, k1, vl), 8, vl);
-}
-
-inline vuint32m2_t vchannel(const Plane &p, float base, vfloat32m2_t lane, size_t vl)
-{
-	const vfloat32m2_t f = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(base, p.bx, lane, vl), 0.0f, vl), 255.0f, vl);
-	return __riscv_vadd_vx_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(f, vl), 1, vl);             // k + 1
-}
-
-// An RGBA texture times the vertex colour; opaque (B_NONE) or alpha blended (B_ALPHA).
-void span_rgba_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x1)
-{
-	const float fy = float(y), fx0 = float(x0);
-	const uint32_t *tex = static_cast<const uint32_t *>(t.tex);
-	const bool dtest = t.flags & F_DEPTH_TEST, dwrite = t.flags & F_DEPTH_WRITE, atest = t.flags & F_ALPHA_TEST;
-	const bool alpha = t.blend == B_ALPHA;
-	float iw0 = at(t.iw, fx0, fy), uw0 = at(t.uw, fx0, fy), vw0 = at(t.vw, fx0, fy);
-	float r0 = at(t.r, fx0, fy), g0 = at(t.g, fx0, fy), b0 = at(t.b, fx0, fy), a0 = at(t.a, fx0, fy);
-	const size_t vlmax = __riscv_vsetvlmax_e32m2();
-	const vfloat32m2_t lane = __riscv_vfcvt_f_xu_v_f32m2(__riscv_vid_v_u32m2(vlmax), vlmax);
-	int x = x0;
-	while (x < x1)
+	const bool dtest = t.flags & F_DEPTH_TEST, dwrite = t.flags & F_DEPTH_WRITE, cwrite = t.flags & F_COLOR_WRITE;
+	const bool warp = t.flags & F_WARP, fog = t.flags & F_FOG, tint = t.flags & F_TINT, atest = t.flags & F_ALPHA_TEST;
+	const bool tile = t.mode == TILE, rgba = t.mode == RGBA, flat = t.mode == FLAT, filter = g_filter;
+	const Blend bl = t.blend;
+	const float fband = float(band0);
+	const Plane piw = t.iw, puw = t.uw, pvw = t.vw, pqu = t.qu, pqv = t.qv, pl = t.l, pf = t.f;
+	const Plane pr = t.r, pg = t.g, pb = t.b, pa = t.a;
+	const uint32_t fogc = t.fog, flatc = t.flat, tr = t.tint[0], tg = t.tint[1], tb = t.tint[2];
+	const int tw = t.tw, tw1 = int(t.tw) - 1, th1 = int(t.th) - 1;
+	const void *tex = tile ? static_cast<const void *>(static_cast<const Mip *>(t.tex)->level[level]) : t.tex;
+	// a tile's level: (256 >> level) texels a side, and its scale to fixed point,
+	// 128 x 2^-level (7 bits of fraction)
+	const uint32_t msk = (256u >> level) - 1, rowb = (256u >> level) * 8;
+	const size_t sh3 = size_t(11 - level);
+	const float kf = 128.0f / float(1 << level);
+	const float half = filter ? 64.0f : 0.0f;
+	const uint32_t *px = L.px;
+	uint32_t *colp = L.col;
+	float *depp = L.dep;
+	const size_t vl = __riscv_vsetvlmax_e32m2();
+	const vu lane = __riscv_vid_v_u32m2(vl);
+	for (int k = 0; k < n; k += kStep)
 	{
-		const size_t vl = __riscv_vsetvl_e32m2(size_t(x1 - x));
-		const vfloat32m2_t iw = vplane(iw0, t.iw.bx, lane, vl);
-		vbool16_t m = dtest ? __riscv_vmfge_vv_f32m2_b16(iw, __riscv_vle32_v_f32m2(dep + x, vl), vl)
-		                    : __riscv_vmset_m_b16(vl);
-		// the texel (or, filtered, the four around the sample), clamped to the texture
-		const int tw1 = int(t.tw) - 1, th1 = int(t.th) - 1;
-		auto texel = [&](vint32m2_t u, vint32m2_t v) {
-			u = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(u, 0, vl), tw1, vl);
-			v = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(v, 0, vl), th1, vl);
-			return __riscv_vluxei32_v_u32m2_m(m, tex, __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(
-				__riscv_vmacc_vx_i32m2(u, int(t.tw), v, vl)), 2, vl), vl);
+		const vu p = __riscv_vle32_v_u32m2(px + k, vl);
+		vm m = __riscv_vmsltu_vx_u32m2_b16(lane, uint32_t(n - k), vl);  // the lanes of the list
+		const vu xi = __riscv_vand_vx_u32m2(p, 0xFFFF, vl), yr = __riscv_vsrl_vx_u32m2(p, 16, vl);
+		const vf fx = __riscv_vfcvt_f_xu_v_f32m2(xi, vl);
+		const vf fy = __riscv_vfadd_vf_f32m2(__riscv_vfcvt_f_xu_v_f32m2(yr, vl), fband, vl);
+		auto plane = [&](const Plane &q) {
+			return __riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(q.a, vl), q.bx, fx, vl), q.by, fy, vl);
 		};
-		vuint32m2_t c;
-		if (g_filter)
+		const vf iw = plane(piw);
+		const vf d0 = __riscv_vle32_v_f32m2(depp + k, vl);
+		if (dtest) m = __riscv_vmand_mm_b16(m, __riscv_vmfge_vv_f32m2_b16(iw, d0, vl), vl);
+		vu c, alpha;
+		if (!flat)
 		{
-			vfloat32m2_t uf, vf;
-			vtexel_f(t, uw0, vw0, 0.0f, 0.0f, iw, lane, vl, uf, vf);
-			vint32m2_t u0, v0;
-			vuint32m2_t fu, fv;
-			vbilin(uf, vf, vl, u0, v0, fu, fv);
-			const vint32m2_t u1 = __riscv_vadd_vx_i32m2(u0, 1, vl), v1 = __riscv_vadd_vx_i32m2(v0, 1, vl);
-			c = vbilerp(texel(u0, v0), texel(u1, v0), texel(u0, v1), texel(u1, v1), fu, fv, vl);
-		}
-		else
-		{
-			vint32m2_t u, v;
-			vtexel(t, uw0, vw0, 0.0f, 0.0f, iw, lane, vl, u, v);
-			c = texel(u, v);
-		}
-		// times the vertex colour
-		const vuint32m2_t r = vmul_ch(c, 0, vchannel(t.r, r0, lane, vl), vl);
-		const vuint32m2_t g = vmul_ch(c, 8, vchannel(t.g, g0, lane, vl), vl);
-		const vuint32m2_t b = vmul_ch(c, 16, vchannel(t.b, b0, lane, vl), vl);
-		const vuint32m2_t a = vmul_ch(c, 24, vchannel(t.a, a0, lane, vl), vl);
-		if (atest) m = __riscv_vmand_mm_b16(m, __riscv_vmsgeu_vx_u32m2_b16(a, 128, vl), vl);
-		vuint32m2_t out;
-		if (alpha)
-		{
-			// src * (a + 1) + dst * (255 - a), >> 8, a channel at a time
-			const vuint32m2_t d = __riscv_vle32_v_u32m2(col + x, vl);
-			const vuint32m2_t a1 = __riscv_vadd_vx_u32m2(a, 1, vl), ia = __riscv_vrsub_vx_u32m2(a, 255, vl);
-			auto mix = [&](vuint32m2_t s, int shift) {
-				const vuint32m2_t dc = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(d, size_t(shift), vl), 0xFF, vl);
-				return __riscv_vsrl_vx_u32m2(__riscv_vmacc_vv_u32m2(__riscv_vmul_vv_u32m2(s, a1, vl), dc, ia, vl), 8, vl);
+			// the texture's (u, v), in texels, and their divisors' reciprocals: the
+			// 7-bit estimate and one Newton step, ~14 bits (a texel at 256 is 8)
+			const vf uw = plane(puw), vw = plane(pvw);
+			auto recip = [&](vf x) {
+				const vf w = __riscv_vfrec7_v_f32m2(x, vl);
+				return __riscv_vfmul_vv_f32m2(w, __riscv_vfnmsac_vv_f32m2(__riscv_vfmv_v_f_f32m2(2.0f, vl), x, w, vl), vl);
 			};
-			out = __riscv_vor_vv_u32m2(__riscv_vor_vv_u32m2(mix(r, 0), __riscv_vsll_vx_u32m2(mix(g, 8), 8, vl), vl),
-			                           __riscv_vor_vx_u32m2(__riscv_vsll_vx_u32m2(mix(b, 16), 16, vl), 0xFF000000u, vl), vl);
+			vf wu, wv;
+			if (warp) { wu = recip(plane(pqu)); wv = recip(plane(pqv)); }
+			else wu = wv = recip(iw);
+			const vf u = __riscv_vfmul_vv_f32m2(uw, wu, vl), v = __riscv_vfmul_vv_f32m2(vw, wv, vl);
+			// the texel (its top-left one, filtered) and the fractions toward the next
+			const vi iu = __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmsub_vf_f32m2(u, kf, __riscv_vfmv_v_f_f32m2(half, vl), vl), __RISCV_FRM_RDN, vl);
+			const vi iv = __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmsub_vf_f32m2(v, kf, __riscv_vfmv_v_f_f32m2(half, vl), vl), __RISCV_FRM_RDN, vl);
+			const vi u0 = __riscv_vsra_vx_i32m2(iu, 7, vl), v0 = __riscv_vsra_vx_i32m2(iv, 7, vl);
+			const vu fu = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(iu), 127, vl);
+			const vu fv = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(iv), 127, vl);
+			if (rgba)
+			{
+				// a texel (or, filtered, the four around the sample), clamped to the
+				// texture; times the vertex colour
+				const uint32_t *t32 = static_cast<const uint32_t *>(tex);
+				auto texel = [&](vi tu, vi tv) {
+					tu = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(tu, 0, vl), tw1, vl);
+					tv = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(tv, 0, vl), th1, vl);
+					return __riscv_vluxei32_v_u32m2_m(m, t32, __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(
+						__riscv_vmacc_vx_i32m2(tu, tw, tv, vl)), 2, vl), vl);
+				};
+				if (filter)
+				{
+					const vi u1 = __riscv_vadd_vx_i32m2(u0, 1, vl), v1 = __riscv_vadd_vx_i32m2(v0, 1, vl);
+					c = vbilin(texel(u0, v0), texel(u1, v0), texel(u0, v1), texel(u1, v1), fu, fv, vl);
+				}
+				else
+					c = texel(u0, v0);
+				// times the vertex colour, (c x (k + 1)) >> 8 a channel
+				auto ch = [&](const Plane &q, int shift) {
+					const vu cc = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(c, size_t(shift), vl), 0xFF, vl);
+					return __riscv_vsrl_vx_u32m2(__riscv_vmul_vv_u32m2(cc, __riscv_vadd_vx_u32m2(vclamp_u8(plane(q), vl), 1, vl), vl), 8, vl);
+				};
+				const vu r = ch(pr, 0), g = ch(pg, 8), b = ch(pb, 16);
+				alpha = ch(pa, 24);
+				if (atest) m = __riscv_vmand_mm_b16(m, __riscv_vmsgeu_vx_u32m2_b16(alpha, 128, vl), vl);
+				c = __riscv_vor_vv_u32m2(__riscv_vor_vv_u32m2(r, __riscv_vsll_vx_u32m2(g, 8, vl), vl),
+				                         __riscv_vor_vv_u32m2(__riscv_vsll_vx_u32m2(b, 16, vl), __riscv_vsll_vx_u32m2(alpha, 24, vl), vl), vl);
+			}
+			else
+			{
+				// A TILE: a texel's pair is 8 bytes, at ((v & mask) << (8 - level) | (u & mask)) x 8;
+				// the row below it one row on (the level's last row is its first again)
+				const uint64_t *t64 = static_cast<const uint64_t *>(tex);
+				const vu col8 = __riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(u0), msk, vl), 3, vl);
+				const vu top = __riscv_vadd_vv_u32m2(__riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(
+					__riscv_vreinterpret_v_i32m2_u32m2(v0), msk, vl), sh3, vl), col8, vl);
+				const vuint64m4_t pt = g_fake_tex ? __riscv_vwmulu_vx_u64m4(top, 0x01010101u, vl) : __riscv_vluxei32_v_u64m4_m(m, t64, top, vl);
+				if (filter)
+				{
+					const vu bot = __riscv_vadd_vx_u32m2(top, rowb, vl);
+					const vuint64m4_t pb2 = g_fake_tex ? __riscv_vwmulu_vx_u64m4(bot, 0x01010101u, vl) : __riscv_vluxei32_v_u64m4_m(m, t64, bot, vl);
+					c = vbilin(__riscv_vnsrl_wx_u32m2(pt, 0, vl), __riscv_vnsrl_wx_u32m2(pt, 32, vl),
+					           __riscv_vnsrl_wx_u32m2(pb2, 0, vl), __riscv_vnsrl_wx_u32m2(pb2, 32, vl), fu, fv, vl);
+				}
+				else
+					c = __riscv_vnsrl_wx_u32m2(pt, 0, vl);
+				// the tile's hole: the (filtered) alpha under half
+				m = __riscv_vmand_mm_b16(m, __riscv_vmsgeu_vx_u32m2_b16(c, 0x80000000u, vl), vl);
+			}
 		}
 		else
-			out = __riscv_vor_vv_u32m2(__riscv_vor_vv_u32m2(r, __riscv_vsll_vx_u32m2(g, 8, vl), vl),
-			                           __riscv_vor_vv_u32m2(__riscv_vsll_vx_u32m2(b, 16, vl), __riscv_vsll_vx_u32m2(a, 24, vl), vl), vl);
-		__riscv_vse32_v_u32m2_m(m, col + x, out, vl);
-		if (dwrite) __riscv_vse32_v_f32m2_m(m, dep + x, iw, vl);
-		x += int(vl);
-		const float s = float(vl);
-		iw0 += t.iw.bx * s;  uw0 += t.uw.bx * s;  vw0 += t.vw.bx * s;
-		r0 += t.r.bx * s;  g0 += t.g.bx * s;  b0 += t.b.bx * s;  a0 += t.a.bx * s;
+			c = __riscv_vmv_v_x_u32m2(flatc, vl);
+		if (!rgba)
+		{
+			// lit: the light (0..255) a byte each, or tinted per channel; alpha x 1
+			const vu li = vclamp_u8(plane(pl), vl);
+			vu mul;
+			if (tint)
+			{
+				const vu r = __riscv_vsrl_vx_u32m2(__riscv_vmul_vx_u32m2(li, tr, vl), 8, vl);
+				const vu g = __riscv_vsrl_vx_u32m2(__riscv_vmul_vx_u32m2(li, tg, vl), 8, vl);
+				const vu b = __riscv_vsrl_vx_u32m2(__riscv_vmul_vx_u32m2(li, tb, vl), 8, vl);
+				mul = __riscv_vor_vv_u32m2(__riscv_vor_vv_u32m2(r, __riscv_vsll_vx_u32m2(g, 8, vl), vl),
+				                           __riscv_vor_vx_u32m2(__riscv_vsll_vx_u32m2(b, 16, vl), 0x80000000u, vl), vl);
+			}
+			else
+				mul = __riscv_vor_vx_u32m2(__riscv_vmul_vx_u32m2(li, 0x00010101u, vl), 0x80000000u, vl);
+			c = __riscv_vor_vx_u32m2(vlit(c, mul, vl), 0xFF000000u, vl);
+			alpha = bl == B_NONE ? c : vclamp_u8(plane(pa), vl);
+		}
+		if (fog)
+		{
+			const vf ff = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(plane(pf), 0.0f, vl), 256.0f, vl);
+			c = vlerp_b(__riscv_vmv_v_x_u32m2(fogc, vl), c, __riscv_vsrl_vx_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(ff, vl), 1, vl), vl);
+		}
+		if (cwrite)
+		{
+			const vu c0 = __riscv_vle32_v_u32m2(colp + k, vl);
+			if (bl != B_NONE) c = vblend(bl, c, c0, alpha, vl);
+			__riscv_vse32_v_u32m2(colp + k, __riscv_vmerge_vvm_u32m2(c0, c, m, vl), vl);
+		}
+		if (dwrite) __riscv_vse32_v_f32m2(depp + k, __riscv_vmerge_vvm_f32m2(d0, iw, m, vl), vl);
 	}
 }
-#endif
 
-// Which span draws a triangle's rows: the vector unit's where they fit
-enum SpanKind { S_ANY, S_TILE, S_RGBA };
-
-SpanKind kind_of(const Tri &t)
+// The list's pixels drawn: their colours and depths in from the band's rows, the
+// pipeline, and out again
+void flush_rvv(const Tri &t, uint32_t *scol, float *sdep, int width, int band0, List &L, int level)
 {
-#if defined(__riscv_vector)
-	if (!g_vector || !(t.flags & F_COLOR_WRITE)) return S_ANY;
-	if ((t.mode == TILE || t.mode == FLAT) && t.blend == B_NONE &&
-	    (t.flags & (F_DEPTH_TEST | F_DEPTH_WRITE)) == (F_DEPTH_TEST | F_DEPTH_WRITE))
-		return S_TILE;
-	if (t.mode == RGBA && (t.blend == B_NONE || t.blend == B_ALPHA) && !(t.flags & F_WARP))
-		return S_RGBA;
-#else
-	(void)t;
-#endif
-	return S_ANY;
+	const bool cwrite = t.flags & F_COLOR_WRITE, dwrite = t.flags & F_DEPTH_WRITE;
+	for (int r = 0; r < L.runs; ++r)
+	{
+		const List::Run &u = L.run[r];
+		const size_t at = size_t(u.row) * size_t(width) + size_t(u.x);
+		if (cwrite) move_words(L.col + u.at, scol + at, u.n);
+		move_words(reinterpret_cast<uint32_t *>(L.dep + u.at), reinterpret_cast<const uint32_t *>(sdep + at), u.n);
+	}
+	run_rvv(t, band0, L, L.n, level);
+	for (int r = 0; r < L.runs; ++r)
+	{
+		const List::Run &u = L.run[r];
+		const size_t at = size_t(u.row) * size_t(width) + size_t(u.x);
+		if (cwrite) move_words(scol + at, L.col + u.at, u.n);
+		if (dwrite) move_words(reinterpret_cast<uint32_t *>(sdep + at), reinterpret_cast<const uint32_t *>(L.dep + u.at), u.n);
+	}
+	L.n = L.runs = 0;
 }
+
+// Words: filled with v, eight registers a step
+inline void fill_words(uint32_t *d, uint32_t v, size_t n)
+{
+	for (size_t vl; n; n -= vl, d += vl)
+	{
+		vl = __riscv_vsetvl_e32m8(n);
+		__riscv_vse32_v_u32m8(d, __riscv_vmv_v_x_u32m8(v, vl), vl);
+	}
+}
+#else
+inline void fill_words(uint32_t *d, uint32_t v, size_t n) { for (size_t i = 0; i < n; ++i) d[i] = v; }
+#endif
 
 // The rows [y0, y1) of one triangle, into the band's scratch (its rows from band0)
 void draw_tri(uint32_t *scol, float *sdep, int width, int band0, const Tri &t, int y0, int y1)
 {
 	const int ya = t.y0 > y0 ? t.y0 : y0, yb = t.y1 < y1 ? t.y1 : y1;
 	if (ya >= yb) return;
-	g_rows += uint64_t(yb - ya);
-	// the edges: x at a row's centre, x[i] + (yc - y[i]) * s[i], for the rows in [lo[i], hi[i])
-	const float *s = t.s, *lo = t.lo, *hi = t.hi;
-	const SpanKind kind = kind_of(t);
+	// each row's span: x at the row's centre on each edge whose rows hold it,
+	// x[i] + (yc - y[i]) * s[i]; the pixels whose centres are in [left, right)
+	int16_t xs[kBandRowsMax], xe[kBandRowsMax];
+	int total = 0;
 	for (int y = ya; y < yb; ++y)
 	{
 		const float yc = float(y) + 0.5f;
 		float xl = 1e30f, xr = -1e30f;
 		for (int i = 0; i < 3; ++i)
 		{
-			if (yc < lo[i] || yc >= hi[i]) continue;
-			const float xi = t.x[i] + (yc - t.y[i]) * s[i];
-			if (xi < xl) xl = xi;
-			if (xi > xr) xr = xi;
+			if (yc < t.lo[i] || yc >= t.hi[i]) continue;
+			const float xi = t.x[i] + (yc - t.y[i]) * t.s[i];
+			xl = xi < xl ? xi : xl;
+			xr = xi > xr ? xi : xr;
 		}
-		if (xl >= xr) continue;
-		// pixels whose centres are in [xl, xr)
-		int x0 = ceil_i(xl - 0.5f), x1 = ceil_i(xr - 0.5f);
-		if (x0 < t.cx0) x0 = t.cx0;
-		if (x1 > t.cx1) x1 = t.cx1;
-		if (x0 >= x1) continue;
-		++g_spans;
-		g_span_px += uint64_t(x1 - x0);
+		int x0 = 0, x1 = 0;
+		if (xl < xr)
+		{
+			x0 = ceil_i(xl - 0.5f);
+			x1 = ceil_i(xr - 0.5f);
+			if (x0 < t.cx0) x0 = t.cx0;
+			if (x1 > t.cx1) x1 = t.cx1;
+			if (x1 < x0) x1 = x0;
+		}
+		xs[y - ya] = int16_t(x0);
+		xe[y - ya] = int16_t(x1);
+		total += x1 - x0;
+	}
+	if (!total || g_prof == 1) return;
+	// THE MIP LEVEL, one for the triangle in the band: at the middle of its middle
+	// row (a face of the game's is one square of its texture or less: what it
+	// covers in 8 rows is near enough one distance)
+	int level = 0;
+	if (t.mode == TILE && g_mip_max > 0)
+	{
+		int ym = (ya + yb) / 2;
+		while (ym > ya && xs[ym - ya] >= xe[ym - ya]) --ym;
+		level = mip_level(t, float(xs[ym - ya] + xe[ym - ya]) * 0.5f, float(ym));
+	}
+	g_hist[total >= 512 ? 10 : 31 - __builtin_clz(uint32_t(total))]++;
+#if defined(__riscv_vector)
+	if (g_vector && total >= vector_min)
+	{
+		// the list, a row's run of pixels at a time; drawn when it is full
+		List L;
+		L.n = L.runs = 0;
+		const size_t vlmax = __riscv_vsetvlmax_e32m2();
+		const vu id = __riscv_vid_v_u32m2(vlmax);
+		for (int y = ya; y < yb; ++y)
+		{
+			int x = xs[y - ya];
+			const int x1 = xe[y - ya];
+			const uint32_t row = uint32_t(y - band0) << 16;
+			while (x < x1)
+			{
+				int n = x1 - x;
+				if (n > kList - L.n) n = kList - L.n;
+				List::Run &u = L.run[L.runs++];
+				u.row = int16_t(y - band0);
+				u.x = int16_t(x);
+				u.n = int16_t(n);
+				u.at = int16_t(L.n);
+				for (int i = 0; i < n;)
+				{
+					const size_t vl = __riscv_vsetvl_e32m2(size_t(n - i));
+					__riscv_vse32_v_u32m2(L.px + L.n + i, __riscv_vadd_vx_u32m2(id, row | uint32_t(x + i), vl), vl);
+					i += int(vl);
+				}
+				L.n += n;
+				x += n;
+				if (L.n == kList || L.runs == kList / 8) flush_rvv(t, scol, sdep, width, band0, L, level);
+			}
+		}
+		if (L.n) flush_rvv(t, scol, sdep, width, band0, L, level);
+		return;
+	}
+#endif
+	for (int y = ya; y < yb; ++y)
+	{
 		uint32_t *col = scol + size_t(y - band0) * width;
 		float *dep = sdep + size_t(y - band0) * width;
-#if defined(__riscv_vector)
-		if (x1 - x0 >= kVectorMin)
-		{
-			if (kind == S_TILE) { span_tile_rvv(col, dep, t, y, x0, x1); continue; }
-			if (kind == S_RGBA) { span_rgba_rvv(col, dep, t, y, x0, x1); continue; }
-		}
-#endif
-		span_any(col, dep, t, y, x0, x1);
+		for (int x = xs[y - ya]; x < xe[y - ya]; ++x) pixel(t, col + x, dep + x, x, y, level);
 	}
 }
 
 }  // namespace
 
 // THE BAND, IN CACHE: its rows are drawn into the thread's scratch (a few rows
-// of colour and depth: the L1's), cleared there, and only the finished colour
-// leaves it -- written once, to its rows of the destination. The depth never
-// reaches memory at all.
-void draw_band(const Frame &f, int y0, int y1, int worker)
+// of colour and depth), cleared there, and only the finished colour leaves it --
+// written once, to its rows of the destination. The depth never reaches memory.
+void draw_band(const Frame &f, int band, int y0, int y1, int worker)
 {
 	uint32_t *scol = f.scolor[worker];
 	float *sdep = f.sdepth[worker];
 	const size_t n = size_t(y1 - y0) * size_t(f.width);
-	for (size_t i = 0; i < n; ++i) scol[i] = 0xFF000000u;          // black, as a clear would leave it
-	memset(sdep, 0, n * sizeof(float));
-	for (int k = 0; k < f.ncmds; ++k)
+	fill_words(scol, 0xFF000000u, n);                                // black, as a clear would leave it
+	fill_words(reinterpret_cast<uint32_t *>(sdep), 0, n);
+	for (int i = f.bin_start[band]; i < f.bin_start[band + 1]; ++i)
 	{
-		const Cmd &c = f.cmds[k];
+		const Cmd &c = f.cmds[f.bin[i]];
 		if (c.kind == C_TRI)
 		{
+			if (g_prof >= 2) continue;
 			const Tri &t = *c.tri;
-			if (t.y1 <= y0 || t.y0 >= y1 || t.cy1 <= y0 || t.cy0 >= y1) continue;
 			const int a = t.cy0 > y0 ? t.cy0 : y0, b = t.cy1 < y1 ? t.cy1 : y1;
-			draw_tri(scol, sdep, f.width, y0, t, a, b);
+			if (a < b) draw_tri(scol, sdep, f.width, y0, t, a, b);
 		}
 		else
 		{
-			if (c.clear_color) for (size_t i = 0; i < n; ++i) scol[i] = c.color;
-			if (c.clear_depth) memset(sdep, 0, n * sizeof(float));
+			if (c.clear_color) fill_words(scol, c.color, n);
+			if (c.clear_depth) fill_words(reinterpret_cast<uint32_t *>(sdep), 0, n);
 		}
 	}
 	for (int y = y0; y < y1; ++y)
-		memcpy(f.color + size_t(y) * size_t(f.stride), scol + size_t(y - y0) * f.width, size_t(f.width) * 4);
+		copy(f.color + size_t(y) * size_t(f.stride), scol + size_t(y - y0) * f.width, size_t(f.width) * 4);
 }
 
-// THE SPAN BENCHMARK: the tile span over a synthetic tile and a wall going away,
-// long and short, by the vector unit and by the scalar code; cycles at the X280's
-// 1750 MHz (Porting.md 1b) from the microsecond clock (U-mode has no rdcycle here).
+void copy(void *d, const void *s, size_t n)
+{
+#if defined(__riscv_vector)
+	uint8_t *dd = static_cast<uint8_t *>(d);
+	const uint8_t *ss = static_cast<const uint8_t *>(s);
+	for (size_t vl; n; n -= vl, dd += vl, ss += vl)
+	{
+		vl = __riscv_vsetvl_e8m8(n);
+		__riscv_vse8_v_u8m8(dd, __riscv_vle8_v_u8m8(ss, vl), vl);
+	}
+#else
+	memcpy(d, s, n);
+#endif
+}
+
+// A tile's mip chain. Level 0 the palette's colours (alpha 0 at index 0, the hole);
+// each level after it 2 x 2 of the one before -- the colours weighted by their
+// alpha (a hole adds nothing to its neighbours), the alpha the four's average. At
+// every level a hole (alpha 0) then takes its neighbours' colour, twice over, so
+// filtering toward it does not darken an edge. Last, each texel paired with the
+// one to its right, and the first row again after the last.
+void make_mip(Mip &m, uint64_t *mem, const uint8_t *tile, const uint32_t *palette)
+{
+	uint32_t *scratch = new uint32_t[2 * 256 * 256];   // a level and the one before it
+	uint32_t *cur = scratch, *prev = scratch + 256 * 256;
+	uint64_t *out = mem;
+	for (int k = 0; k < kMipLevels; ++k)
+	{
+		const int s = 256 >> k, msk = s - 1;
+		if (k == 0)
+			for (int i = 0; i < 256 * 256; ++i) cur[i] = tile[i] ? (palette[tile[i]] | 0xFF000000u) : 0u;
+		else
+		{
+			const int ps = s * 2;
+			for (int y = 0; y < s; ++y)
+				for (int x = 0; x < s; ++x)
+				{
+					const uint32_t q[4] = { prev[(2 * y) * ps + 2 * x], prev[(2 * y) * ps + 2 * x + 1],
+					                        prev[(2 * y + 1) * ps + 2 * x], prev[(2 * y + 1) * ps + 2 * x + 1] };
+					uint32_t sa = 0, sc[3] = { 0, 0, 0 };
+					for (int j = 0; j < 4; ++j)
+					{
+						const uint32_t a = q[j] >> 24;
+						sa += a;
+						for (int c = 0; c < 3; ++c) sc[c] += ((q[j] >> (8 * c)) & 0xFF) * a;
+					}
+					uint32_t o = 0;
+					if (sa)
+					{
+						o = ((sa + 2) / 4) << 24;
+						for (int c = 0; c < 3; ++c) o |= ((sc[c] + sa / 2) / sa) << (8 * c);
+					}
+					cur[y * s + x] = o;
+				}
+		}
+		// the holes' colours: their coloured neighbours' average, twice (a hole that
+		// gets one counts as coloured the second time)
+		for (int pass = 0; pass < 2; ++pass)
+		{
+			uint32_t *src = prev;                      // the level as it was
+			memcpy(src, cur, sizeof(uint32_t) * size_t(s) * size_t(s));
+			for (int y = 0; y < s; ++y)
+				for (int x = 0; x < s; ++x)
+				{
+					if (src[y * s + x] & 0xFF000000u || (pass && (src[y * s + x] & 0x00FFFFFFu))) continue;
+					uint32_t n = 0, sc[3] = { 0, 0, 0 };
+					for (int dy = -1; dy <= 1; ++dy)
+						for (int dx = -1; dx <= 1; ++dx)
+						{
+							const uint32_t q = src[((y + dy) & msk) * s + ((x + dx) & msk)];
+							if (!(q & 0xFF000000u) && !(pass && (q & 0x00FFFFFFu))) continue;
+							++n;
+							for (int c = 0; c < 3; ++c) sc[c] += (q >> (8 * c)) & 0xFF;
+						}
+					if (n) cur[y * s + x] = ((sc[0] / n) | (sc[1] / n) << 8 | (sc[2] / n) << 16) & 0x00FFFFFFu;
+				}
+		}
+		m.level[k] = out;
+		for (int y = 0; y <= s; ++y)
+			for (int x = 0; x < s; ++x)
+				out[y * s + x] = uint64_t(cur[(y & msk) * s + x]) | uint64_t(cur[(y & msk) * s + ((x + 1) & msk)]) << 32;
+		out += size_t(s + 1) * size_t(s);
+		uint32_t *t = prev; prev = cur; cur = t;
+	}
+	delete[] scratch;
+}
+
+#if defined(__riscv_vector)
+// THE VECTOR UNIT'S OWN COSTS (bench): cycles a step of 32 lanes of a few kinds of
+// instruction, and of vadd at each group size, independent and chained
+#define VOPS8(LM, OPS) asm volatile("vsetvli zero, %0, e32, " LM ", ta, ma\n" OPS : : "r"(avl) : "memory")
+#define VADD8(D0, D1, D2, D3, D4, D5, D6, D7, S) \
+	"vadd.vv " D0 "," D0 "," S "\nvadd.vv " D1 "," D1 "," S "\nvadd.vv " D2 "," D2 "," S "\nvadd.vv " D3 "," D3 "," S "\n" \
+	"vadd.vv " D4 "," D4 "," S "\nvadd.vv " D5 "," D5 "," S "\nvadd.vv " D6 "," D6 "," S "\nvadd.vv " D7 "," D7 "," S "\n"
+static void bench_ops(void (*log)(const char *))
+{
+	static uint32_t buf[4096], out[4096];
+	static uint32_t idx[64];
+	for (int i = 0; i < 64; ++i) idx[i] = uint32_t(((i * 37) & 63) * 64 * 4);
+	char line[200];
+	const int reps = 100000;
+	const size_t avl = 1024;
+	double ind[4], dep[4];
+	for (int i = 0; i < 4; ++i)
+	{
+		uint64_t t0 = plat_time_us();
+		for (int r = 0; r < reps; ++r)
+			switch (i)
+			{
+			case 0: VOPS8("m1", VADD8("v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v1")); break;
+			case 1: VOPS8("m2", VADD8("v8", "v10", "v12", "v14", "v16", "v18", "v20", "v22", "v2")); break;
+			case 2: VOPS8("m4", VADD8("v8", "v12", "v16", "v20", "v24", "v28", "v8", "v12", "v4")); break;
+			case 3: VOPS8("m8", VADD8("v8", "v16", "v24", "v8", "v16", "v24", "v8", "v16", "v0")); break;
+			}
+		uint64_t t1 = plat_time_us();
+		for (int r = 0; r < reps; ++r)
+			switch (i)
+			{
+			case 0: VOPS8("m1", VADD8("v8", "v8", "v8", "v8", "v8", "v8", "v8", "v8", "v1")); break;
+			case 1: VOPS8("m2", VADD8("v8", "v8", "v8", "v8", "v8", "v8", "v8", "v8", "v2")); break;
+			case 2: VOPS8("m4", VADD8("v8", "v8", "v8", "v8", "v8", "v8", "v8", "v8", "v4")); break;
+			case 3: VOPS8("m8", VADD8("v8", "v8", "v8", "v8", "v8", "v8", "v8", "v8", "v0")); break;
+			}
+		uint64_t t2 = plat_time_us();
+		ind[i] = double(t1 - t0) * 1750.0 / double(reps) / 8.0;
+		dep[i] = double(t2 - t1) * 1750.0 / double(reps) / 8.0;
+	}
+	snprintf(line, sizeof line, "raster: vadd cycles, independent / chained: m1 %.1f / %.1f, m2 %.1f / %.1f, m4 %.1f / %.1f, m8 %.1f / %.1f",
+	         ind[0], dep[0], ind[1], dep[1], ind[2], dep[2], ind[3], dep[3]);
+	log(line);
+	const size_t vl = __riscv_vsetvlmax_e32m2();
+	const vu ix = __riscv_vle32_v_u32m2(idx, vl);
+	vu acc = __riscv_vmv_v_x_u32m2(0, vl);
+	uint64_t t[4];
+	uint64_t t0 = plat_time_us();
+	for (int r = 0; r < reps; ++r) acc = __riscv_vadd_vv_u32m2(acc, __riscv_vle32_v_u32m2(buf + (r & 63) * 32, vl), vl);
+	t[0] = plat_time_us() - t0; t0 = plat_time_us();
+	for (int r = 0; r < reps; ++r) acc = __riscv_vadd_vv_u32m2(acc, __riscv_vluxei32_v_u32m2(buf + (r & 63), ix, vl), vl);
+	t[1] = plat_time_us() - t0; t0 = plat_time_us();
+	for (int r = 0; r < reps; ++r) __riscv_vse32_v_u32m2(out + (r & 63) * 32, acc, vl);
+	t[2] = plat_time_us() - t0; t0 = plat_time_us();
+	for (int r = 0; r < reps; ++r) __riscv_vsuxei32_v_u32m2(out + (r & 63) * 32, ix, acc, vl);
+	t[3] = plat_time_us() - t0;
+	buf[0] = __riscv_vmv_x_s_u32m2_u32(acc);
+	auto cyc = [&](uint64_t us) { return double(us) * 1750.0 / double(reps); };
+	snprintf(line, sizeof line, "raster: a step of 32 lanes, cycles: vle %.1f, gather %.1f, vse %.1f, scatter %.1f",
+	         cyc(t[0]), cyc(t[1]), cyc(t[2]), cyc(t[3]));
+	log(line);
+}
+#endif
+
+// THE PIXEL BENCHMARK: a row of a tile's pixels -- a wall going away, filtered and
+// mip-mapped as set -- long and short, by the vector pipeline and by the scalar
+// code; cycles at the X280's 1750 MHz (Porting.md 1b) from the microsecond clock
+// (U-mode has no rdcycle here).
 void bench(void (*log)(const char *))
 {
+#if defined(__riscv_vector)
+	bench_ops(log);
+#endif
 	static uint8_t tile[65536];
-	static uint32_t lit[kLevels * 256];
+	static uint32_t pal[256];
+	static uint64_t mem[kMipTexels];
+	static Mip mip;
 	for (int i = 0; i < 65536; ++i) tile[i] = uint8_t((i * 2654435761u) >> 24) | 1;
-	for (int i = 0; i < kLevels * 256; ++i) lit[i] = 0xFF000000u | uint32_t(i * 0x010101);
-	const int W = 512, H = 4;
-	static uint32_t color[W * H];
-	static float depth[W * H];
+	for (int i = 0; i < 256; ++i) pal[i] = 0xFF000000u | uint32_t(i * 0x010101);
+	make_mip(mip, mem, tile, pal);
+	const int W = 512;
+	static uint32_t color[W];
+	static float depth[W];
 	Tri t{};
 	t.mode = TILE; t.blend = B_NONE; t.flags = F_DEPTH_TEST | F_DEPTH_WRITE | F_COLOR_WRITE;
-	t.tex = tile; t.lit = lit;
+	t.tex = &mip;
+	// a triangle whose row 0 is x in [0, 2048), clipped to [0, len)
+	t.x[0] = 0.0f; t.y[0] = 0.0f; t.x[1] = 4096.0f; t.y[1] = 0.0f; t.x[2] = 0.0f; t.y[2] = 1.0f;
+	t.s[1] = -4096.0f; t.lo[1] = 0.0f; t.hi[1] = 1.0f;
+	t.lo[2] = 0.0f; t.hi[2] = 1.0f;
+	t.y0 = 0; t.y1 = 1; t.cy0 = 0; t.cy1 = 1;
 	t.iw = Plane{0.01f, 1e-6f, 0.0f};
 	t.uw = Plane{0.0f, 0.0071f, 0.0f}; t.vw = Plane{0.0f, 0.0013f, 0.0f};
 	t.l  = Plane{40.0f, 0.3f, 0.0f};
 	char line[160];
-	static const int lens[] = {480, 64, 16, 6};
+	static const int lens[] = {480, 64, 24, 8, 4, 2, 1};
+	const bool vector = g_vector;
 	for (int len : lens)
 		for (int vec = 0; vec < 2; ++vec)
 		{
 #if !defined(__riscv_vector)
 			if (vec) continue;
 #endif
+			g_vector = vec;
+			vector_min = vec ? 1 : kVectorMin;
+			t.cx0 = 0; t.cx1 = int16_t(len);
 			const int reps = 2000000 / len + 1;
 			const uint64_t t0 = plat_time_us();
 			for (int r = 0; r < reps; ++r)
 			{
-				memset(depth, 0, sizeof(float) * size_t(len));
-#if defined(__riscv_vector)
-				if (vec) { span_tile_rvv(color, depth, t, 0, 0, len); continue; }
-#endif
-				span_any(color, depth, t, 0, 0, len);
+				fill_words(reinterpret_cast<uint32_t *>(depth), 0, size_t(len));
+				draw_tri(color, depth, W, 0, t, 0, 1);
 			}
 			const uint64_t t1 = plat_time_us();
-			snprintf(line, sizeof line, "raster: bench %s span of %d: %.1f cycles a pixel",
+			snprintf(line, sizeof line, "raster: bench %s, a row of %d: %.1f cycles a pixel",
 			         vec ? "vector" : "scalar", len, double(t1 - t0) * 1750.0 / double(reps) / double(len));
 			log(line);
 		}
+	g_vector = vector;
+	vector_min = kVectorMin;
 }
 
 }  // namespace ra

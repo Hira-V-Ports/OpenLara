@@ -8,37 +8,46 @@
 // transformed, lit, clipped and set up (their attributes as planes over the
 // screen), and clears, in the game's order. At the end of the frame the list is
 // drawn by several threads at once, each into BANDS of rows of its own -- every
-// band walks the whole list in order, so the picture is exactly the one a single
-// thread would draw, and no two threads ever touch one pixel or one depth.
+// band walks its commands in order, so the picture is exactly the one a single
+// thread would draw, and no two threads ever touch one pixel or one depth. The
+// commands are BINNED: each band has the list of those that touch its rows.
 //
 // THE PIXEL PIPELINE, per triangle (Tri::mode):
-//   TILE     a texel of an 8-bit tile (the level's textures, 256 x 256), index 0
-//            transparent; its colour at the pixel's light from the LIT PALETTE
-//   FLAT     one palette index for the whole triangle (the level's untextured
-//            faces), likewise
+//   TILE     a texel of a tile (the level's textures, 256 x 256) as RGBA8888, from
+//            its MIP CHAIN (Mip: the tile and its halvings, made once a level from
+//            the 8-bit tile and the palette); alpha 0 where the tile has index 0,
+//            its hole. Times the light.
+//   FLAT     one colour for the whole triangle (the level's untextured faces),
+//            likewise times the light
 //   RGBA     a texel of an RGBA8888 texture (the title's picture, the video's
 //            frames), times the vertex colour; alpha tested when asked
-// then the depth test (1/w: nearer is larger, 0 is nothing drawn), the blend, and
-// the writes.
+// then the fog, the depth test (1/w: nearer is larger, 0 is nothing drawn), the
+// blend, and the writes.
 //
 // A BAND IS DRAWN IN CACHE: into its thread's scratch -- the band's rows of colour
-// and depth, a few KiB, cleared there -- and only its finished colour is written
-// out, once, to the destination (the window's own buffer). The depth never
-// reaches memory, and the picture is never copied again. Texture coordinates are perspective-correct: u/w and v/w are
-// planes, divided by the 1/w plane at every pixel.
+// and depth, cleared there -- and only its finished colour is written out, once,
+// to the destination (the window's own buffer). The depth never reaches memory,
+// and the picture is never copied again. Texture coordinates are perspective-
+// correct: u/w and v/w are planes, divided by the 1/w plane at every pixel.
 //
 // THE LIGHT is the game's GL shaders' (hirav/gapi_hv.h shade()): a vertex's
 // brightness as a light value 0..255 (128 = 1.0, the texture as it is; 255 about
-// twice), interpolated over the face. A LIT PALETTE is the palette at 64 levels of
-// it (kLevels x 256 RGBA8888: the front end builds one for each palette and
-// shading), so a pixel's colour is one lookup: lit[level << 8 | index]. The level is the light's top 6 bits after
-// a 2 x 2 ordered dither of its bottom 2, so a gradient keeps all 256 steps to
-// the eye.
+// twice), interpolated over the face; a channel of the colour is c x light / 128,
+// at most 255. A water room's colours are tinted (Tri::tint), as the GL path's.
+#include <stddef.h>
 #include <stdint.h>
 
 namespace ra {
 
-constexpr int kLevels = 64;               // light levels a lit palette has
+constexpr int kMipLevels = 9;             // 256 x 256 down to 1 x 1
+
+// A tile's mip chain: level k is (256 >> k) squared of RGBA8888, row after row (and
+// its first row again after the last), each texel as a PAIR with the one to its
+// right (wrapping), in 64 bits: a bilinear sample is two gathers, not four. A texel's alpha is how much of it is the
+// tile's (not its hole): 255 or 0 at level 0, the average of the four below it at
+// the others (their colours weighted by it); a hole's colour is its neighbours',
+// so a filtered edge is not darkened by it -- the alpha, filtered too, decides.
+struct Mip { const uint64_t *level[kMipLevels]; };
 
 enum Mode : uint8_t { TILE = 0, FLAT = 1, RGBA = 2 };
 enum Blend : uint8_t { B_NONE = 0, B_ALPHA, B_ADD, B_MULT, B_PREMULT };
@@ -49,6 +58,7 @@ enum Flags : uint8_t {
 	F_COLOR_WRITE = 8,
 	F_WARP        = 16,       // the texture is warped (qu, qv): u = (u qu/w) / (qu/w)
 	F_FOG         = 32,       // mixed toward `fog` by the plane f (256: none of it)
+	F_TINT        = 64,       // TILE, FLAT: the light tinted per channel by `tint`
 };
 
 // A plane over the screen: value(x, y) = a + bx * x + by * y at pixel (x, y), its
@@ -66,16 +76,16 @@ struct Tri {
 	Mode  mode;
 	Blend blend;
 	uint8_t flags;
-	uint8_t flat;                // FLAT: the palette index
 	Plane iw;                    // 1/w
 	Plane uw, vw;                // u/w, v/w (texels: TILE in 0..256, RGBA in 0..tw/th); warped: u qu/w, v qv/w
 	Plane qu, qv;                // F_WARP: qu/w, qv/w, the texture's own divisors
 	Plane l;                     // TILE, FLAT: the light, 0..255, 128 = 1.0 (screen-linear)
 	Plane f;                     // F_FOG: how much of the picture is left, 0..256 (screen-linear)
 	uint32_t fog;                // F_FOG: the fog's colour, RGBA8888
+	uint32_t flat;               // FLAT: the colour, RGBA8888
+	uint16_t tint[3];            // F_TINT: each channel's share of the light, 0..256
 	Plane r, g, b, a;            // RGBA: the vertex colour, 0..255 (screen-linear); the alpha for every mode
-	const void *tex;             // TILE: 64 KiB of indices; RGBA: tw x th of RGBA8888
-	const uint32_t *lit;         // TILE, FLAT: the lit palette, kLevels x 256 RGBA8888
+	const void *tex;             // TILE: its Mip; RGBA: tw x th of RGBA8888
 	uint16_t tw, th;             // RGBA: the texture's size (powers of two are not assumed)
 };
 
@@ -94,23 +104,39 @@ struct Frame {
 	uint32_t *const *scolor;     // each thread's scratch: band_rows x width of colour,
 	float *const *sdepth;        // and of depth
 	int width, height;
-	const Cmd *cmds;  int ncmds;
-	int band_rows;               // rows a band
+	const Cmd *cmds;             // every command, in the game's order
+	const int *bin;              // each band's: the indices of its commands, in order,
+	const int *bin_start;        // band b's from bin_start[b] to bin_start[b + 1]
+	int band_rows;               // rows a band (at most kBandRowsMax)
 };
+constexpr int kBandRowsMax = 16;
 
-// Whether the spans are the vector unit's (the `vector` setting; on by default).
+// Whether the pixels are the vector unit's (the `vector` setting; on by default).
 extern bool g_vector;
-// Whether textures are filtered (bilinear; the `filter` setting, on by default).
+// Whether textures are filtered (bilinear; the `filter` setting, on by default), and
+// how far tiles are mip-mapped (the `mipmap` setting): the smallest level used, 0
+// for the tile alone.
 extern bool g_filter;
-// Counted as the frame is drawn (exact with one thread; with more, close).
-extern uint64_t g_spans, g_span_px, g_rows;
+extern int g_mip_max;
+// For measuring (the replay): 0 all of it; 1 no pixels drawn; 2 no triangles at all.
+extern int g_prof;
+extern bool g_fake_tex;                   // (the replay: tiles' texels made up, not read)
+extern uint32_t g_hist[11];
 
-// Draw rows [y0, y1) of the frame (at most band_rows of them): every command, in
-// order, clipped to them, in thread `worker`'s scratch; then out to the destination.
-void draw_band(const Frame &f, int y0, int y1, int worker);
+// Draw band `band`, rows [y0, y1) of the frame: its commands, in order, in thread
+// `worker`'s scratch; then out to the destination.
+void draw_band(const Frame &f, int band, int y0, int y1, int worker);
 
-// The span benchmark (the `bench` setting): cycles a pixel of the common span,
-// long and short, by the vector unit and by the scalar code, to `log`.
+// A tile's mip chain, made from its 8-bit indices and the palette (RGBA8888; index
+// 0 the hole) into `mem` (kMipTexels pairs), level 0 the colours as they are.
+constexpr int kMipTexels = 87892;         // 256 x 257 + 128 x 129 + ... + 1 x 2
+void make_mip(Mip &m, uint64_t *mem, const uint8_t *tile, const uint32_t *palette);
+
+// n bytes from s to d (not overlapping), by the vector unit when it has it
+void copy(void *d, const void *s, size_t n);
+
+// The pixel benchmark (the `bench` setting): cycles a pixel of a row of a
+// triangle's pixels, long and short, by the vector unit and by the scalar code.
 void bench(void (*log)(const char *));
 
 }  // namespace ra

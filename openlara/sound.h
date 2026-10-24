@@ -794,12 +794,26 @@ namespace Sound {
             strcpy(buf, contentDir);
             strcat(buf, stream->name);
 
-            data = new uint8[stream->size];
-            stream->raw(data, stream->size);
-
             alloc.alloc_buffer_length_in_bytes = 256 * 1024;
             alloc.alloc_buffer = new char[alloc.alloc_buffer_length_in_bytes];
+        #ifdef _OS_HIRAV
+            // HIRAV: a track from a file is decoded from it as it plays (the mixer's
+            // thread reads it), not read whole first: a track of the CD's is up to
+            // 1.8 MB, and the game stopped for it (the wolves' cue in Vilcabamba)
+            // (from where the stream is: it has read ahead into its own buffer)
+            data = NULL;
+            ogg = NULL;
+            if (stream->f) {
+                fseek(stream->f, long(stream->baseOffset) + stream->pos, SEEK_SET);
+                ogg = stb_vorbis_open_file_section(stream->f, 0, NULL, &alloc, unsigned(stream->size - stream->pos));
+            }
+            if (!ogg)
+        #endif
+            {
+            data = new uint8[stream->size];
+            stream->raw(data, stream->size);
             ogg = stb_vorbis_open_memory(data, stream->size, NULL, &alloc);
+            }
             ASSERT(ogg);
             stb_vorbis_info info = stb_vorbis_get_info(ogg);
             this->channels = info.channels;

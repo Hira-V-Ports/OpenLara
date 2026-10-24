@@ -1755,6 +1755,9 @@ struct Level : IGame {
             atlasSprites =
             atlasGlyphs  = new Texture(level.tiles8, level.tilesCount);
             GAPI::initPalette(level.palette, level.lightmap);
+            #ifdef _OS_HIRAV
+            GAPI::prepareTiles(level.tiles8, level.tilesCount);   // HIRAV: the tiles' mip chains, now, not as the game first draws each
+            #endif
         #elif defined(_GAPI_GU)
             atlasRooms   =
             atlasObjects =

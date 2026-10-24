@@ -366,6 +366,8 @@ int fputs(const char *s, FILE *f)
 	return 0;
 }
 int putchar(int c) { const char ch = char(c); console_put(&ch, 1); return c; }
+int fgetc(FILE *f) { unsigned char ch; return fread(&ch, 1, 1, f) == 1 ? ch : EOF; }
+int getc(FILE *f) { return fgetc(f); }
 int fputc(int c, FILE *f) { const char ch = char(c); if (f && !is_console(f)) fwrite(&ch, 1, 1, f); else console_put(&ch, 1); return c; }
 int fflush(FILE *) { return 0; }
 void setbuf(FILE *, char *) { }
