@@ -36,10 +36,6 @@ int ol_init(const char *content, const char *save, int w, int h, const char *lev
 	Core::height = h;
 	Core::defLang = 0;
 
-	ra::g_vector = plat_setting("vector", 1) != 0;
-	ra::g_filter = plat_setting("filter", 1) != 0;
-	ra::g_mip_max = plat_setting("mipmap", 1) ? 4 : 0;
-	if (plat_setting("bench", 0)) ra::bench(plat_log);
 	Game::init(level);
 	GAPI::resize();
 	return 0;

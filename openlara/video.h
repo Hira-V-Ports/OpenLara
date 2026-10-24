@@ -525,7 +525,7 @@ struct Video {
             }
 
         #ifdef _OS_HIRAV
-            ra::copy(pixels, nextFrame, width * height * 4);     // HIRAV: the vector unit's
+            sw3dr::copy(pixels, nextFrame, width * height * 4);  // HIRAV: the vector unit's (sw3dr.lib)
         #else
             memcpy(pixels, nextFrame, width * height * 4);
         #endif

@@ -8,7 +8,7 @@ folder is its Hira-V port, `OpenLara.app`: the Blackhole's alone for now
 | | |
 |---|---|
 | `openlara/` | upstream's engine at `3b268ca` ("Allow game data in symlink dirs for nix platform", #535): the headers the game is (`game.h` and what it includes), `lang/`, `libs/` (`stb_vorbis`, `minimp3`, `tinf`), and of the graphics back ends only `gapi/sw.h`, the software renderer. Upstream's other platforms, its OpenGL/Vulkan/D3D back ends, shaders, tools and the fixed-point engine for the GBA are left out. |
-| `hirav/` | ours: `game.cpp` (the whole game as one unit, and the `os*` calls it asks of a platform), `gapi_hv.h` (the game's graphics: the back end in place of `gapi/sw.h`), `raster.cpp`/`raster.h` (the rasterizer), `compat.cpp` (its C library), `sys.cpp` and `hv_sys.h` (Hira-V's files and clock under that library), `plat.h` (all the game and the frontend share) |
+| `hirav/` | ours: `game.cpp` (the whole game as one unit, and the `os*` calls it asks of a platform), `gapi_hv.h` (the game's graphics: the back end in place of `gapi/sw.h`, over `sw3dr.lib`), `vmath.h` (a sine in lanes, for its light), `compat.cpp` (its C library), `sys.cpp` and `hv_sys.h` (Hira-V's files and clock under that library), `plat.h` (all the game and the frontend share) |
 | `openlara.cpp` | the frontend: the window, the keys, the sound, the loop |
 | `OpenLara.app/`, `icon.txt` | the bundle's skeleton and its icon |
 
@@ -60,7 +60,13 @@ so working sets are kept small and reused.)
 Upstream's software renderer (`gapi/sw.h`, kept unused) draws 8-bit tiles affine, without
 depth, drops any face that crosses the near plane and skips everything drawn from an RGBA
 texture (the title's picture, the videos). `hirav/gapi_hv.h` is the game's graphics
-interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer under it:
+interface as a GPU would implement it, over **`sw3dr.lib`**, Hira-V's software 3D renderer
+(`software/lib/sw3dr.hpp`, [docs/sw3dr.md](../../../docs/sw3dr.md)) -- which began here and
+was made a library any program can load. The library has the frame (recording, preparing,
+binning, the bands), the textures and every pixel; OpenLara keeps what is the game's: each
+draw's state translated, its **vertex stage** (`vertexBlock()`: the game's light, below, in
+the vector unit, a block of vertices at a time) and **face hook** (`OlStage::face`: flat faces,
+the water's soft surface), the tiles as the library's textures, and the inventory's blur.
 
 - **Recorded, prepared, drawn.** A draw (`DIP`) is only recorded, on the game's thread: its
   geometry (a dynamic mesh's, which the game rewrites between draws, copied) and the state
@@ -127,7 +133,11 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
 
 Measured on the Blackhole at 640 x 480, filtered and mip-mapped (the console has it every
 5 s): Level 2 (Vilcabamba), a frame ~6 ms -- recorded ~0.5 ms (the game's thread),
-prepared ~1.05 ms, drawn ~4.4 ms on three harts. A filtered tile pixel ~23 cycles on a long
+prepared ~1.05 ms, drawn ~4.4 ms on three harts. At 960 x 540 (the default), the first 300
+frames from the level's start, before and after the move to `sw3dr.lib` (2026-10-24): drawn
+7.5 / 7.4 ms, prepared 2.1 / 2.1-2.3 ms, recorded 0.70 / 0.83 ms (the draws go through the
+library's interface: ~0.5 us each more); frame 200 redrawn on one thread 19.5 / 19.3 ms,
+prepared on one 2.17 / 2.23 ms. A filtered tile pixel ~23 cycles on a long
 row (`bench`); a frame redrawn on one thread, whole and in parts (`replay = N`).
 
 ## The sound

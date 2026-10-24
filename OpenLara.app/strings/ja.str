@@ -1,0 +1,3 @@
+# OpenLara.app の言葉、日本語。ウィンドウはゲームだけ。
+info.name        = OpenLara
+info.description = OpenLara：トゥームレイダー（ゲームのデータは /sd/data/assets/TR1_GOLD/ に）
