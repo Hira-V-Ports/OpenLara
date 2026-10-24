@@ -27,9 +27,12 @@
 // THE SETTINGS, /sd/config/OpenLara/app.cfg over app.base.cfg (ucfg):
 //
 //   data = /sd/data/assets/TR1_GOLD/   where DATA/ is; one line a folder, in order
-//   size = 320x240                the picture the game draws
+//   size = 640x480                the picture the game draws
 //   scale = auto                  the picture 1 to 4 times as big (auto: as big
 //                                 as fits, up to 3); --1x .. --4x win over it
+//   filter = on                   textures filtered (bilinear), as the GL path's
+//   threads = 3, vector = on      the drawing's threads (1..3) and its vector unit,
+//   bench = off                   and the span benchmark at start: for measuring
 //
 // THE PICTURE is the canvas's own RGBA8888, drawn straight into a free one of the
 // window's three buffers (hirav/raster.cpp writes each band there once, from
@@ -84,7 +87,7 @@ u32  g_queue[kBuffers] = {};
 u32  g_queued = 0;
 u32  g_scale = 1;
 const Args *g_args = nullptr;
-u32  g_gw = 320, g_gh = 240;              // the game's picture
+u32  g_gw = 640, g_gh = 480;              // the game's picture
 u32  g_ox = 0, g_oy = 0;                  // where it is in the client
 ucfg::Cfg g_config;
 ucfg::State *g_state = nullptr;
@@ -635,7 +638,7 @@ int umain(const Args &args)
         return 1;
     }
     const char *save = exists("/sd/config/OpenLara") ? "/sd/config/OpenLara/" : "/net/config/OpenLara/";
-    char size[16] = "320x240";
+    char size[16] = "640x480";
     g_config.get("size", size, sizeof size);
     parse_size(size, g_gw, g_gh);
     Line().s("openlara: data ").s(data).s(", settings and saved games in ").s(save)

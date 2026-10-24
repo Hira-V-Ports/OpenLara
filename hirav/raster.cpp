@@ -163,9 +163,22 @@ void span_any(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x1)
 			}
 			else
 			{
-				const int tu = u < 0 ? 0 : u >= t.tw ? t.tw - 1 : u, tv = v < 0 ? 0 : v >= t.th ? t.th - 1 : v;
-				c = modulate(rgba[tv * t.tw + tu], to_u8(at(t.r, fx, fy)), to_u8(at(t.g, fx, fy)),
-				             to_u8(at(t.b, fx, fy)), alpha);
+				auto texel = [&](int tu, int tv) {
+					tu = tu < 0 ? 0 : tu >= t.tw ? t.tw - 1 : tu;
+					tv = tv < 0 ? 0 : tv >= t.th ? t.th - 1 : tv;
+					return rgba[tv * t.tw + tu];
+				};
+				uint32_t tc;
+				if (g_filter)
+				{
+					const float su = uf - 0.5f, sv = vf - 0.5f;
+					const int u0 = int(__builtin_floorf(su)), v0 = int(__builtin_floorf(sv));
+					const uint32_t fu = uint32_t((su - float(u0)) * 256.0f), fv = uint32_t((sv - float(v0)) * 256.0f);
+					tc = bilerp(texel(u0, v0), texel(u0 + 1, v0), texel(u0, v0 + 1), texel(u0 + 1, v0 + 1), fu, fv);
+				}
+				else
+					tc = texel(u, v);
+				c = modulate(tc, to_u8(at(t.r, fx, fy)), to_u8(at(t.g, fx, fy)), to_u8(at(t.b, fx, fy)), alpha);
 				if (atest && (c >> 24) < 128) continue;
 			}
 		}
@@ -381,14 +394,31 @@ void span_rgba_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x
 		const vfloat32m2_t iw = vplane(iw0, t.iw.bx, lane, vl);
 		vbool16_t m = dtest ? __riscv_vmfge_vv_f32m2_b16(iw, __riscv_vle32_v_f32m2(dep + x, vl), vl)
 		                    : __riscv_vmset_m_b16(vl);
-		vint32m2_t u, v;
-		vtexel(t, uw0, vw0, 0.0f, 0.0f, iw, lane, vl, u, v);
-		// clamped to the texture, then its texel
-		u = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(u, 0, vl), int(t.tw) - 1, vl);
-		v = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(v, 0, vl), int(t.th) - 1, vl);
-		const vuint32m2_t off = __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(
-			__riscv_vmacc_vx_i32m2(u, int(t.tw), v, vl)), 2, vl);
-		const vuint32m2_t c = __riscv_vluxei32_v_u32m2_m(m, tex, off, vl);
+		// the texel (or, filtered, the four around the sample), clamped to the texture
+		const int tw1 = int(t.tw) - 1, th1 = int(t.th) - 1;
+		auto texel = [&](vint32m2_t u, vint32m2_t v) {
+			u = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(u, 0, vl), tw1, vl);
+			v = __riscv_vmin_vx_i32m2(__riscv_vmax_vx_i32m2(v, 0, vl), th1, vl);
+			return __riscv_vluxei32_v_u32m2_m(m, tex, __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(
+				__riscv_vmacc_vx_i32m2(u, int(t.tw), v, vl)), 2, vl), vl);
+		};
+		vuint32m2_t c;
+		if (g_filter)
+		{
+			vfloat32m2_t uf, vf;
+			vtexel_f(t, uw0, vw0, 0.0f, 0.0f, iw, lane, vl, uf, vf);
+			vint32m2_t u0, v0;
+			vuint32m2_t fu, fv;
+			vbilin(uf, vf, vl, u0, v0, fu, fv);
+			const vint32m2_t u1 = __riscv_vadd_vx_i32m2(u0, 1, vl), v1 = __riscv_vadd_vx_i32m2(v0, 1, vl);
+			c = vbilerp(texel(u0, v0), texel(u1, v0), texel(u0, v1), texel(u1, v1), fu, fv, vl);
+		}
+		else
+		{
+			vint32m2_t u, v;
+			vtexel(t, uw0, vw0, 0.0f, 0.0f, iw, lane, vl, u, v);
+			c = texel(u, v);
+		}
 		// times the vertex colour
 		const vuint32m2_t r = vmul_ch(c, 0, vchannel(t.r, r0, lane, vl), vl);
 		const vuint32m2_t g = vmul_ch(c, 8, vchannel(t.g, g0, lane, vl), vl);
