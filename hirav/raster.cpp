@@ -528,7 +528,7 @@ void draw_band(const Frame &f, int y0, int y1, int worker)
 		const Cmd &c = f.cmds[k];
 		if (c.kind == C_TRI)
 		{
-			const Tri &t = f.tris[c.tri];
+			const Tri &t = *c.tri;
 			if (t.y1 <= y0 || t.y0 >= y1 || t.cy1 <= y0 || t.cy0 >= y1) continue;
 			const int a = t.cy0 > y0 ? t.cy0 : y0, b = t.cy1 < y1 ? t.cy1 : y1;
 			draw_tri(scol, sdep, f.width, y0, t, a, b);

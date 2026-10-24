@@ -85,7 +85,7 @@ struct Cmd {
 	CmdKind kind;
 	uint8_t clear_color, clear_depth;
 	uint32_t color;              // C_CLEAR: the colour, RGBA8888
-	uint32_t tri;                // C_TRI: its index in Frame::tris
+	const Tri *tri;              // C_TRI: the triangle (in the list of the thread that made it)
 };
 
 struct Frame {
@@ -95,7 +95,6 @@ struct Frame {
 	float *const *sdepth;        // and of depth
 	int width, height;
 	const Cmd *cmds;  int ncmds;
-	const Tri *tris;
 	int band_rows;               // rows a band
 };
 
