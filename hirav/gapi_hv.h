@@ -70,7 +70,7 @@ namespace GAPI {
     // it the clock is (mesh.h and level.h, HIRAV, hand over the frames and the phase)
     int fxFade = 1;
 
-    // THE LIGHT'S CURVE (`gamma`, a percentage k): a vertex's brightness b (1: the texture
+    // THE LIGHT'S CURVE (`lighting.gamma`, a percentage k; off or 0: none, no cost): a vertex's brightness b (1: the texture
     // as it is) made b (1 + k (b - 1)) below 1 -- between b and b^2: the dim dimmer, deeper
     // shadows -- and as it was from 1 up (the brightly lit not blown out). The unlit (the
     // interface, the menus, the videos) as they are.
@@ -385,7 +385,7 @@ namespace GAPI {
                 L = 1.0f;
         }
         float b = dif * L;
-        b *= 1.0f + lightGamma * (min(b, 1.0f) - 1.0f);
+        if (lightGamma > 0.0f) b *= 1.0f + lightGamma * (min(b, 1.0f) - 1.0f);
         f = 1.0f;
         if (ls.fogDensity > 0.0f) {
             f = fastExp(-(ls.view - p).length() * ls.fogDensity);
@@ -901,8 +901,9 @@ namespace GAPI {
                             L = vsplat(1.0f, vl);
                     }
                     VF b = __riscv_vfmul_vv_f32m2(dif, L, vl);
-                    b = __riscv_vfmul_vv_f32m2(b, __riscv_vfmadd_vf_f32m2(__riscv_vfsub_vf_f32m2(__riscv_vfmin_vf_f32m2(b, 1.0f, vl), 1.0f, vl),
-                                                                          lightGamma, vsplat(1.0f, vl), vl), vl);
+                    if (lightGamma > 0.0f)
+                        b = __riscv_vfmul_vv_f32m2(b, __riscv_vfmadd_vf_f32m2(__riscv_vfsub_vf_f32m2(__riscv_vfmin_vf_f32m2(b, 1.0f, vl), 1.0f, vl),
+                                                                              lightGamma, vsplat(1.0f, vl), vl), vl);
                     if (ls.fogDensity > 0.0f) {
                         const VF ex = __riscv_vfrsub_vf_f32m2(px, ls.view.x, vl), ey = __riscv_vfrsub_vf_f32m2(py, ls.view.y, vl);
                         const VF ez = __riscv_vfrsub_vf_f32m2(pz, ls.view.z, vl);
@@ -1550,7 +1551,7 @@ namespace GAPI {
         fxRipple         = plat_setting("ripple", 1);
         fxTest           = plat_setting("water_test", 0);
         fxFade           = plat_setting("anim_fade", 1);
-        lightGamma       = float(plat_setting("gamma", 50)) * 0.01f;
+        lightGamma       = float(plat_setting("lighting.gamma", 50)) * 0.01f;
         LOG("Renderer : %s\n", "Hira-V (perspective-correct, depth, RVV, prepared and drawn over the harts)");
         support.texNPOT = true;
     }
