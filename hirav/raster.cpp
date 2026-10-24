@@ -31,6 +31,7 @@
 namespace ra {
 
 bool g_vector = true;
+bool g_filter = true;
 uint64_t g_spans = 0, g_span_px = 0, g_rows = 0;
 
 namespace {
@@ -72,6 +73,17 @@ inline uint32_t fogged(uint32_t c, uint32_t fog, uint32_t f)
 	return o;
 }
 inline uint32_t fog_of(float f) { return f <= 0.0f ? 0u : f >= 256.0f ? 256u : uint32_t(f); }
+
+// a + (b - a) x f / 256 on all four channels, two at a time (0x00FF00FF)
+inline uint32_t lerp4(uint32_t a, uint32_t b, uint32_t f)
+{
+	const uint32_t g = 256 - f, M = 0x00FF00FFu;
+	return ((((a & M) * g + (b & M) * f) >> 8) & M) | ((((a >> 8) & M) * g + ((b >> 8) & M) * f) & ~M);
+}
+inline uint32_t bilerp(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t fu, uint32_t fv)
+{
+	return lerp4(lerp4(c00, c10, fu), lerp4(c01, c11, fu), fv);
+}
 
 // src over dst by the blend; `a` the source's alpha, 0..255
 inline uint32_t blend(Blend mode, uint32_t src, uint32_t dst, uint32_t a)
@@ -122,10 +134,28 @@ void span_any(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x1)
 			c = t.lit[level(at(t.l, fx, fy), x, y) << 8 | t.flat];
 		else
 		{
-			int u, v;
-			if (warp) { u = to_int(at(t.uw, fx, fy) / at(t.qu, fx, fy)); v = to_int(at(t.vw, fx, fy) / at(t.qv, fx, fy)); }
-			else { const float w = 1.0f / iw; u = to_int(at(t.uw, fx, fy) * w); v = to_int(at(t.vw, fx, fy) * w); }
-			if (t.mode == TILE)
+			float uf, vf;
+			if (warp) { uf = at(t.uw, fx, fy) / at(t.qu, fx, fy); vf = at(t.vw, fx, fy) / at(t.qv, fx, fy); }
+			else { const float w = 1.0f / iw; uf = at(t.uw, fx, fy) * w; vf = at(t.vw, fx, fy) * w; }
+			const int u = to_int(uf), v = to_int(vf);
+			if (t.mode == TILE && g_filter)
+			{
+				// bilinear, as span_tile_rvv: the nearest decides the hole
+				const float su = uf - 0.5f, sv = vf - 0.5f;
+				const int u0 = int(__builtin_floorf(su)), v0 = int(__builtin_floorf(sv));
+				const uint32_t fu = uint32_t((su - float(u0)) * 256.0f), fv = uint32_t((sv - float(v0)) * 256.0f);
+				const int ua = u0 & 255, ub = (u0 + 1) & 255, va = (v0 & 255) << 8, vb = ((v0 + 1) & 255) << 8;
+				uint32_t i00 = tile[va | ua], i10 = tile[va | ub], i01 = tile[vb | ua], i11 = tile[vb | ub];
+				const uint32_t n = fv >= 128 ? (fu >= 128 ? i11 : i01) : (fu >= 128 ? i10 : i00);
+				if (!n) continue;
+				if (!i00) i00 = n;
+				if (!i10) i10 = n;
+				if (!i01) i01 = n;
+				if (!i11) i11 = n;
+				const uint32_t lv = level(at(t.l, fx, fy), x, y) << 8;
+				c = bilerp(t.lit[lv | i00], t.lit[lv | i10], t.lit[lv | i01], t.lit[lv | i11], fu, fv);
+			}
+			else if (t.mode == TILE)
 			{
 				const uint8_t i = tile[((v & 255) << 8) | (u & 255)];
 				if (!i) continue;                                   // the tile's hole
@@ -164,22 +194,74 @@ inline vfloat32m2_t vrecip(vfloat32m2_t x, size_t vl)
 	return __riscv_vfmul_vv_f32m2(w, __riscv_vfnmsac_vv_f32m2(__riscv_vfmv_v_f_f32m2(2.0f, vl), x, w, vl), vl);
 }
 
-// The texture's (u, v) at each lane, perspective-correct (or warped)
-inline void vtexel(const Tri &t, float uw0, float vw0, float qu0, float qv0, vfloat32m2_t iw, vfloat32m2_t lane,
-                   size_t vl, vint32m2_t &u, vint32m2_t &v)
+// The texture's (u, v) at each lane, in texels, perspective-correct (or warped)
+inline void vtexel_f(const Tri &t, float uw0, float vw0, float qu0, float qv0, vfloat32m2_t iw, vfloat32m2_t lane,
+                     size_t vl, vfloat32m2_t &u, vfloat32m2_t &v)
 {
 	const vfloat32m2_t uw = vplane(uw0, t.uw.bx, lane, vl), vw = vplane(vw0, t.vw.bx, lane, vl);
 	if (t.flags & F_WARP)
 	{
-		u = __riscv_vfcvt_rtz_x_f_v_i32m2(__riscv_vfmul_vv_f32m2(uw, vrecip(vplane(qu0, t.qu.bx, lane, vl), vl), vl), vl);
-		v = __riscv_vfcvt_rtz_x_f_v_i32m2(__riscv_vfmul_vv_f32m2(vw, vrecip(vplane(qv0, t.qv.bx, lane, vl), vl), vl), vl);
+		u = __riscv_vfmul_vv_f32m2(uw, vrecip(vplane(qu0, t.qu.bx, lane, vl), vl), vl);
+		v = __riscv_vfmul_vv_f32m2(vw, vrecip(vplane(qv0, t.qv.bx, lane, vl), vl), vl);
 	}
 	else
 	{
 		const vfloat32m2_t w = vrecip(iw, vl);
-		u = __riscv_vfcvt_rtz_x_f_v_i32m2(__riscv_vfmul_vv_f32m2(uw, w, vl), vl);
-		v = __riscv_vfcvt_rtz_x_f_v_i32m2(__riscv_vfmul_vv_f32m2(vw, w, vl), vl);
+		u = __riscv_vfmul_vv_f32m2(uw, w, vl);
+		v = __riscv_vfmul_vv_f32m2(vw, w, vl);
 	}
+}
+
+// ...as the texel it falls in (toward zero, as the scalar code)
+inline void vtexel(const Tri &t, float uw0, float vw0, float qu0, float qv0, vfloat32m2_t iw, vfloat32m2_t lane,
+                   size_t vl, vint32m2_t &u, vint32m2_t &v)
+{
+	vfloat32m2_t uf, vf;
+	vtexel_f(t, uw0, vw0, qu0, qv0, iw, lane, vl, uf, vf);
+	u = __riscv_vfcvt_rtz_x_f_v_i32m2(uf, vl);
+	v = __riscv_vfcvt_rtz_x_f_v_i32m2(vf, vl);
+}
+
+// BILINEAR: the four texels around a sample at (u, v) (texel centres at +0.5) and
+// its fractions 0..256 toward the right and the lower ones
+inline void vbilin(vfloat32m2_t u, vfloat32m2_t v, size_t vl, vint32m2_t &u0, vint32m2_t &v0, vuint32m2_t &fu, vuint32m2_t &fv)
+{
+	const vfloat32m2_t su = __riscv_vfsub_vf_f32m2(u, 0.5f, vl), sv = __riscv_vfsub_vf_f32m2(v, 0.5f, vl);
+	u0 = __riscv_vfcvt_x_f_v_i32m2_rm(su, __RISCV_FRM_RDN, vl);
+	v0 = __riscv_vfcvt_x_f_v_i32m2_rm(sv, __RISCV_FRM_RDN, vl);
+	const vfloat32m2_t du = __riscv_vfsub_vv_f32m2(su, __riscv_vfcvt_f_x_v_f32m2(u0, vl), vl);
+	const vfloat32m2_t dv = __riscv_vfsub_vv_f32m2(sv, __riscv_vfcvt_f_x_v_f32m2(v0, vl), vl);
+	fu = __riscv_vminu_vx_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(__riscv_vfmul_vf_f32m2(du, 256.0f, vl), vl), 256, vl);
+	fv = __riscv_vminu_vx_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(__riscv_vfmul_vf_f32m2(dv, 256.0f, vl), vl), 256, vl);
+}
+
+// a + (b - a) x f / 256 on all four channels at once, a pair of them a multiply
+// (0x00FF00FF: each in 16 bits, its products below 65536)
+inline vuint32m2_t vlerp4(vuint32m2_t a, vuint32m2_t b, vuint32m2_t f, vuint32m2_t g, size_t vl)
+{
+	const uint32_t M = 0x00FF00FFu;
+	const vuint32m2_t rb = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(__riscv_vmacc_vv_u32m2(
+		__riscv_vmul_vv_u32m2(__riscv_vand_vx_u32m2(a, M, vl), g, vl), __riscv_vand_vx_u32m2(b, M, vl), f, vl), 8, vl), M, vl);
+	const vuint32m2_t ga = __riscv_vand_vx_u32m2(__riscv_vmacc_vv_u32m2(
+		__riscv_vmul_vv_u32m2(__riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(a, 8, vl), M, vl), g, vl),
+		__riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(b, 8, vl), M, vl), f, vl), ~M, vl);
+	return __riscv_vor_vv_u32m2(rb, ga, vl);
+}
+
+// The four corners blended: (c00, c10) and (c01, c11) along u, then along v
+inline vuint32m2_t vbilerp(vuint32m2_t c00, vuint32m2_t c10, vuint32m2_t c01, vuint32m2_t c11, vuint32m2_t fu, vuint32m2_t fv, size_t vl)
+{
+	const vuint32m2_t gu = __riscv_vrsub_vx_u32m2(fu, 256, vl), gv = __riscv_vrsub_vx_u32m2(fv, 256, vl);
+	return vlerp4(vlerp4(c00, c10, fu, gu, vl), vlerp4(c01, c11, fu, gu, vl), fv, gv, vl);
+}
+
+// The fog (F_FOG): c x f + fog x (256 - f), >> 8, the factor a plane over the span
+inline vuint32m2_t vfog(const Tri &t, vuint32m2_t c, float f0, vfloat32m2_t lane, size_t vl)
+{
+	if (!(t.flags & F_FOG)) return c;
+	const vfloat32m2_t ff = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(f0, t.f.bx, lane, vl), 0.0f, vl), 256.0f, vl);
+	const vuint32m2_t fi = __riscv_vfcvt_rtz_xu_f_v_u32m2(ff, vl), gi = __riscv_vrsub_vx_u32m2(fi, 256, vl);
+	return vlerp4(__riscv_vmv_v_x_u32m2(t.fog, vl), c, fi, gi, vl) ;
 }
 
 // A tile (or a flat face): opaque but for index 0, depth tested and written, no blend.
@@ -187,7 +269,7 @@ void span_tile_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x
 {
 	const float fy = float(y), fx0 = float(x0);
 	const uint8_t *tile = static_cast<const uint8_t *>(t.tex);
-	const bool flat = t.mode == FLAT;
+	const bool flat = t.mode == FLAT, filter = g_filter && !flat;
 	float iw0 = at(t.iw, fx0, fy), uw0 = at(t.uw, fx0, fy), vw0 = at(t.vw, fx0, fy), l0 = at(t.l, fx0, fy);
 	const bool warp = t.flags & F_WARP, fog = t.flags & F_FOG;
 	float qu0 = warp ? at(t.qu, fx0, fy) : 0.0f, qv0 = warp ? at(t.qv, fx0, fy) : 0.0f;
@@ -205,10 +287,18 @@ void span_tile_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x
 		const size_t vl = __riscv_vsetvl_e32m2(size_t(x1 - x));
 		const vfloat32m2_t iw = vplane(iw0, t.iw.bx, lane, vl);
 		vbool16_t m = __riscv_vmfge_vv_f32m2_b16(iw, __riscv_vle32_v_f32m2(dep + x, vl), vl);
-		vuint32m2_t idx;
+		// the level: the light (clamped to 0..255) plus the dither, its top 6 bits, << 8
+		const vfloat32m2_t lf = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(l0, t.l.bx, lane, vl), 0.0f, vl), 255.0f, vl);
+		vuint32m2_t lv = __riscv_vsrl_vx_u32m2(__riscv_vadd_vv_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(lf, vl), dith, vl), 2, vl);
+		lv = __riscv_vsll_vx_u32m2(__riscv_vminu_vx_u32m2(lv, kLevels - 1, vl), 8, vl);
+		// a colour from the lit palette: (level << 8 | index) * 4, where the mask says
+		auto lit = [&](vuint32m2_t i, vbool16_t mm) {
+			return __riscv_vluxei32_v_u32m2_m(mm, t.lit, __riscv_vsll_vx_u32m2(__riscv_vor_vv_u32m2(lv, i, vl), 2, vl), vl);
+		};
+		vuint32m2_t c;
 		if (flat)
-			idx = __riscv_vmv_v_x_u32m2(t.flat, vl);
-		else
+			c = lit(__riscv_vmv_v_x_u32m2(t.flat, vl), m);
+		else if (!filter)
 		{
 			vint32m2_t u, v;
 			vtexel(t, uw0, vw0, qu0, qv0, iw, lane, vl, u, v);
@@ -217,30 +307,39 @@ void span_tile_rvv(uint32_t *col, float *dep, const Tri &t, int y, int x0, int x
 			const vuint32m2_t off = __riscv_vor_vv_u32m2(
 				__riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(v), 255, vl), 8, vl),
 				__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(u), 255, vl), vl);
-			idx = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, off, vl), vl);
+			const vuint32m2_t idx = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, off, vl), vl);
 			m = __riscv_vmand_mm_b16(m, __riscv_vmsne_vx_u32m2_b16(idx, 0, vl), vl);
+			c = lit(idx, m);
 		}
-		// the level: the light (clamped to 0..255) plus the dither, its top 6 bits
-		const vfloat32m2_t lf = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(l0, t.l.bx, lane, vl), 0.0f, vl), 255.0f, vl);
-		vuint32m2_t lv = __riscv_vsrl_vx_u32m2(__riscv_vadd_vv_u32m2(__riscv_vfcvt_rtz_xu_f_v_u32m2(lf, vl), dith, vl), 2, vl);
-		lv = __riscv_vminu_vx_u32m2(lv, kLevels - 1, vl);
-		// the colour: one gather from the lit palette, at (level << 8 | index) * 4
-		const vuint32m2_t at4 = __riscv_vsll_vx_u32m2(__riscv_vor_vv_u32m2(__riscv_vsll_vx_u32m2(lv, 8, vl), idx, vl), 2, vl);
-		vuint32m2_t c = __riscv_vluxei32_v_u32m2_m(m, t.lit, at4, vl);
-		if (fog)
+		else
 		{
-			// c x f + fog x (256 - f), >> 8, a channel at a time
-			const vfloat32m2_t ff = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(vplane(f0, t.f.bx, lane, vl), 0.0f, vl), 256.0f, vl);
-			const vuint32m2_t fi = __riscv_vfcvt_rtz_xu_f_v_u32m2(ff, vl), gi = __riscv_vrsub_vx_u32m2(fi, 256, vl);
-			vuint32m2_t o = __riscv_vmv_v_x_u32m2(0xFF000000u, vl);
-			for (int sh = 0; sh < 24; sh += 8)
-			{
-				const vuint32m2_t ch = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(c, size_t(sh), vl), 0xFF, vl);
-				const vuint32m2_t mixd = __riscv_vmacc_vv_u32m2(__riscv_vmul_vx_u32m2(gi, (t.fog >> sh) & 0xFF, vl), ch, fi, vl);
-				o = __riscv_vor_vv_u32m2(o, __riscv_vsll_vx_u32m2(__riscv_vsrl_vx_u32m2(mixd, 8, vl), size_t(sh), vl), vl);
-			}
-			c = o;
+			// BILINEAR: the four texels' indices; the nearest decides the hole (index
+			// 0), and a hole among the other three takes the nearest's colour, so a
+			// sprite's edge is not darkened by the black behind it
+			vfloat32m2_t uf, vf;
+			vtexel_f(t, uw0, vw0, qu0, qv0, iw, lane, vl, uf, vf);
+			vint32m2_t bu0, bv0;
+			vuint32m2_t bfu, bfv;
+			vbilin(uf, vf, vl, bu0, bv0, bfu, bfv);
+			const vuint32m2_t ua = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(bu0), 255, vl);
+			const vuint32m2_t ub = __riscv_vand_vx_u32m2(__riscv_vadd_vx_u32m2(ua, 1, vl), 255, vl);
+			const vuint32m2_t va = __riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(bv0), 255, vl), 8, vl);
+			const vuint32m2_t vb = __riscv_vand_vx_u32m2(__riscv_vadd_vx_u32m2(va, 256, vl), 0xFF00, vl);
+			vuint32m2_t i00 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(va, ua, vl), vl), vl);
+			vuint32m2_t i10 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(va, ub, vl), vl), vl);
+			vuint32m2_t i01 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(vb, ua, vl), vl), vl);
+			vuint32m2_t i11 = __riscv_vzext_vf4_u32m2(__riscv_vluxei32_v_u8mf2_m(m, tile, __riscv_vor_vv_u32m2(vb, ub, vl), vl), vl);
+			const vbool16_t right = __riscv_vmsgeu_vx_u32m2_b16(bfu, 128, vl), lower = __riscv_vmsgeu_vx_u32m2_b16(bfv, 128, vl);
+			const vuint32m2_t top = __riscv_vmerge_vvm_u32m2(i00, i10, right, vl), bot = __riscv_vmerge_vvm_u32m2(i01, i11, right, vl);
+			const vuint32m2_t nearest = __riscv_vmerge_vvm_u32m2(top, bot, lower, vl);
+			m = __riscv_vmand_mm_b16(m, __riscv_vmsne_vx_u32m2_b16(nearest, 0, vl), vl);
+			i00 = __riscv_vmerge_vvm_u32m2(i00, nearest, __riscv_vmseq_vx_u32m2_b16(i00, 0, vl), vl);
+			i10 = __riscv_vmerge_vvm_u32m2(i10, nearest, __riscv_vmseq_vx_u32m2_b16(i10, 0, vl), vl);
+			i01 = __riscv_vmerge_vvm_u32m2(i01, nearest, __riscv_vmseq_vx_u32m2_b16(i01, 0, vl), vl);
+			i11 = __riscv_vmerge_vvm_u32m2(i11, nearest, __riscv_vmseq_vx_u32m2_b16(i11, 0, vl), vl);
+			c = vbilerp(lit(i00, m), lit(i10, m), lit(i01, m), lit(i11, m), bfu, bfv, vl);
 		}
+		c = vfog(t, c, f0, lane, vl);
 		__riscv_vse32_v_u32m2_m(m, col + x, c, vl);
 		__riscv_vse32_v_f32m2_m(m, dep + x, iw, vl);
 		x += int(vl);

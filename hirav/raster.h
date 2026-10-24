@@ -101,6 +101,8 @@ struct Frame {
 
 // Whether the spans are the vector unit's (the `vector` setting; on by default).
 extern bool g_vector;
+// Whether textures are filtered (bilinear; the `filter` setting, on by default).
+extern bool g_filter;
 // Counted as the frame is drawn (exact with one thread; with more, close).
 extern uint64_t g_spans, g_span_px, g_rows;
 

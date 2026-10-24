@@ -37,6 +37,7 @@ int ol_init(const char *content, const char *save, int w, int h, const char *lev
 	Core::defLang = 0;
 
 	ra::g_vector = plat_setting("vector", 1) != 0;
+	ra::g_filter = plat_setting("filter", 1) != 0;
 	if (plat_setting("bench", 0)) ra::bench(plat_log);
 	Game::init(level);
 	GAPI::resize();
