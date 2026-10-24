@@ -85,7 +85,8 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
   palette as the level loads, on all the threads: each texel stored with its right-hand
   neighbour (two gathers a bilinear sample), a hole's colour its neighbours' (no dark edges;
   the alpha is filtered and tested), one level per triangle in a band (the texture's rate of
-  change, GL's rule). A sample is kept inside the face's own texture in the page (the page's
+  change: the geometric mean of its rates across and down the screen, rounded down -- not
+  GL's larger of them, which blurs a floor seen low). A sample is kept inside the face's own texture in the page (the page's
   textures are unpadded: else every face edge had a line of its neighbour's colour).
 - **Perspective-correct** texturing, a **depth** buffer (1/w; 1 - z/w where a projection
   has no perspective), the trapezoid warp of room quads (the GL path's projective

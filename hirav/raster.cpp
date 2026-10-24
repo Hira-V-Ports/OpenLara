@@ -29,9 +29,9 @@
 // point; 1/w from the 7-bit estimate and one Newton step. A filtered, mip-mapped
 // tile's pixel is ~23 cycles on a long row (bench()), against ~36 before.
 //
-// THE MIP LEVEL is the texture's rate of change at a pixel, the largest of du/dx,
-// dv/dx, du/dy, dv/dy in texels (GL's), rounded to a level -- one for a triangle in
-// a band, from the middle of it (draw_tri()).
+// THE MIP LEVEL is the texture's rate of change at a pixel, in texels: the
+// geometric mean of its rates across and down the screen, rounded down to a level
+// (mip_level()) -- one for a triangle in a band, from the middle of it (draw_tri()).
 #include "raster.h"
 #include "plat.h"
 #include <string.h>
@@ -63,10 +63,13 @@ inline uint32_t clamp255(uint32_t v) { return v > 255 ? 255 : v; }
 inline float at(const Plane &p, float x, float y) { return p.a + p.bx * x + p.by * y; }
 inline uint32_t to_u8(float f) { return f <= 0.0f ? 0u : f >= 255.0f ? 255u : uint32_t(f); }
 
-// THE MIP LEVEL at a pixel: log2 of the texture's largest rate of change there (in
-// texels a pixel), rounded: level k for rho^2 in [2^(2k-1), 2^(2k+1)), read off
-// rho^2's exponent. u = U / D (D: 1/w, or the warp's own divisor), so
-// du/dx = (U_x - u D_x) / D.
+// THE MIP LEVEL at a pixel: log2 of the texture's rate of change there (in texels
+// a pixel), rounded down. The rate is the geometric mean of the two directions'
+// (across, ax = (du/dx)^2 + (dv/dx)^2, and down, ay), not GL's larger of them: a
+// floor seen low, squeezed down the screen, keeps its detail across it (a little
+// more shimmer for it). log2(rho) = log2(ax ay) / 4: level k for ax ay in
+// [2^4k, 2^(4k+4)), read off the product's exponent. u = U / D (D: 1/w, or the
+// warp's own divisor), so du/dx = (U_x - u D_x) / D.
 int mip_level(const Tri &t, float fx, float fy)
 {
 	if (t.mode != TILE || g_mip_max <= 0) return 0;
@@ -79,8 +82,8 @@ int mip_level(const Tri &t, float fx, float fy)
 	const float dudx = (t.uw.bx - u * pu.bx) * wu, dudy = (t.uw.by - u * pu.by) * wu;
 	const float dvdx = (t.vw.bx - v * pv.bx) * wv, dvdy = (t.vw.by - v * pv.by) * wv;
 	const float ax = dudx * dudx + dvdx * dvdx, ay = dudy * dudy + dvdy * dvdy;
-	union { float f; uint32_t u; } b = { ax > ay ? ax : ay };
-	const int k = (int((b.u >> 23) & 0xFF) - 126) >> 1;
+	union { float f; uint32_t u; } b = { ax * ay };
+	const int k = (int((b.u >> 23) & 0xFF) - 127) >> 2;
 	return k <= 0 ? 0 : k > g_mip_max ? g_mip_max : k;
 }
 
