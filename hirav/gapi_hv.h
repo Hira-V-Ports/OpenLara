@@ -362,6 +362,7 @@ namespace GAPI {
         uint16        tint[3];
         uint16        tw, th;
         bool          warp;
+        bool          soft;               // ra::Tri::soft
         short4        clip;
     };
 
@@ -536,6 +537,7 @@ namespace GAPI {
         t.mode  = d.mode;
         t.blend = d.blend;
         t.flags = d.flags;
+        t.soft  = d.soft;
         t.flat  = swPaletteColor[flat];
         t.tint[0] = d.tint[0];  t.tint[1] = d.tint[1];  t.tint[2] = d.tint[2];
         t.tex   = d.tex;
@@ -933,6 +935,15 @@ namespace GAPI {
                                     fabsf(p[1].qu - p[0].qu) > 1e-3f || fabsf(p[1].qv - p[0].qv) > 1e-3f ||
                                     fabsf(p[2].qu - p[0].qu) > 1e-3f || fabsf(p[2].qv - p[0].qv) > 1e-3f);
             const uint8 flat = flatFace ? vb[ib[i]].color.x : 0;
+            // a room's blended face lying flat -- the water's surface -- fades at its
+            // texture's edges; a standing one (leaves, grates) keeps them sharp
+            if (!flatFace && d.mode == ra::TILE && (d.blend == ra::B_PREMULT || d.blend == ra::B_ALPHA) && r.ls.type == 2) {
+                const short4 &p0 = vb[ib[i]].coord, &p1 = vb[ib[i + 1]].coord, &p2 = vb[ib[i + 2]].coord;
+                const vec3 e1 = vec3(float(p1.x - p0.x), float(p1.y - p0.y), float(p1.z - p0.z));
+                const vec3 e2 = vec3(float(p2.x - p0.x), float(p2.y - p0.y), float(p2.z - p0.z));
+                const vec3 nn = e1.cross(e2);
+                dd.soft = nn.y * nn.y > 0.8f * nn.length2();
+            }
             if (prepStop == 3) continue;
             for (int q = 1; q + 1 < n; q++)
                 emit(wk, r, dd, p[0], p[q], p[q + 1], flat);
@@ -1558,6 +1569,7 @@ namespace GAPI {
                   (alphaTest ? ra::F_ALPHA_TEST : 0) | (colorWrite ? ra::F_COLOR_WRITE : 0) | (water ? ra::F_TINT : 0);
         d.clip = swClipRect;
         d.warp = false;
+        d.soft = false;
 
         grow(frameRecs, frameRecCap, frameRecCount + 1);
         const int k = frameRecCount++;

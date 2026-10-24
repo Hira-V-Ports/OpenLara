@@ -77,6 +77,8 @@ struct Tri {
 	Mode  mode;
 	Blend blend;
 	uint8_t flags;
+	uint8_t soft;                // TILE, blended: blended by the texture's filtered alpha (its edges
+	                             // fade: the water's surface); else (and opaque) the alpha is tested
 	Plane iw;                    // 1/w
 	Plane dz;                    // F_ZDEPTH: the depth, nearer larger (0: nothing drawn), for a
 	                             // projection without perspective (w the same everywhere): 1 - z/w

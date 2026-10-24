@@ -217,7 +217,7 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 			else
 				c = uint32_t(top);
 			// the tile's hole: the alpha under half; blended (run_rvv()), none at all
-			const bool soft = t.blend == B_PREMULT || t.blend == B_ALPHA;
+			const bool soft = t.soft;
 			if (soft ? !(c >> 24) : (c >> 24) < 128) return;
 			if (soft) alpha = ((c >> 24) * (alpha + 1)) >> 8;
 		}
@@ -226,7 +226,7 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		c = t.flat;
 	if (t.mode != RGBA) c = lit(t, c, to_u8(at(t.l, fx, fy))) | 0xFF000000u;
 	if (t.flags & F_FOG) c = lerp_b(t.fog, c, fog_of(at(t.f, fx, fy)));
-	const bool soft = t.mode == TILE && (t.blend == B_PREMULT || t.blend == B_ALPHA);
+	const bool soft = t.mode == TILE && t.soft;
 	if (soft && t.blend == B_PREMULT)
 		for (int s = 0; s < 24; s += 8)
 			c = (c & ~(0xFFu << s)) | (((((c >> s) & 0xFF) * (alpha + 1)) >> 8) << s);
@@ -366,10 +366,10 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	const bool warp = t.flags & F_WARP, fog = t.flags & F_FOG, tint = t.flags & F_TINT, atest = t.flags & F_ALPHA_TEST;
 	const bool tile = t.mode == TILE, rgba = t.mode == RGBA, flat = t.mode == FLAT, filter = g_filter;
 	const Blend bl = t.blend;
-	// a tile drawn blended (the rooms' see-through faces: the water's surface) has
-	// its texture's alpha, filtered, for its blend, as the GL path: its edges fade.
-	// Drawn opaque (walls, leaves) the alpha is tested: half and more is drawn.
-	const bool soft = tile && (bl == B_PREMULT || bl == B_ALPHA);
+	// a soft tile (Tri::soft: the water's surface) has its texture's alpha, filtered,
+	// for its blend, as the GL path: its edges fade. Any other (walls, leaves,
+	// grates) has the alpha tested: half and more is drawn, the edge sharp.
+	const bool soft = tile && t.soft;
 	const float fband = float(band0);
 	const Plane pdz = t.dz;
 	const bool zdepth = t.flags & F_ZDEPTH;
@@ -860,6 +860,7 @@ void bench(void (*log)(const char *))
 	static float depth[W];
 	Tri t{};
 	t.mode = TILE; t.blend = B_NONE; t.flags = F_DEPTH_TEST | F_DEPTH_WRITE | F_COLOR_WRITE;
+	t.soft = 0;
 	t.tex = &mip;
 	// a triangle whose row 0 is x in [0, 2048), clipped to [0, len)
 	t.x[0] = 0.0f; t.y[0] = 0.0f; t.x[1] = 4096.0f; t.y[1] = 0.0f; t.x[2] = 0.0f; t.y[2] = 1.0f;

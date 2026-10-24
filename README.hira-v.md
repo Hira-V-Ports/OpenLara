@@ -34,9 +34,26 @@ the loader moves cannot have. `hirav/compat.cpp` is the C library it calls -- De
 stdio's `FILE` made real (the game reads its levels, music and saved games with `fopen`; each
 `FILE` has a 16 KiB read buffer of its own), plus `qsort` and `rand`. `<math.h>` is umath's.
 
+All of it is built for the vector unit (`-march=rv64imafdcv_zvl512b_...`, `OpenLara_REQ_EXT
+:= v`): the compiler vectorizes where it can (the game, the codecs, the frontend), and the
+hot paths are ours, by hand (below). A thread's vector state is its own from its first vector
+instruction (`system/core/context.S`).
+
 `core.h` gets a platform of its own (`__HIRAV__` -> `_OS_HIRAV`, `_GAPI_SW`, no pthreads):
 the fixed-function path (FFP: 8-bit texture tiles, render states, a model matrix and four
 lights a draw), with our back end in place of upstream's software renderer.
+
+## The vector unit, as measured
+
+What the design follows (the `bench` setting prints it): the X280's vector datapath is 256
+bits, so an instruction on an m2 group of e32 (32 lanes at VLEN 512) takes 4 cycles,
+chained to the one before it at no more cost; a gather costs 2.2 cycles an element, a
+scatter 6.8, a load or store of 32 in a row 6 or 7 in all. A step of a pipeline costs its
+instructions and its gathers -- whether it has 32 elements or one -- and a scalar load
+after vector stores waits for them to be done. So: full steps, few instructions, no
+scatters, nothing read by the scalar core inside a vector loop. (A strided load or store is
+priced as a gather or a scatter; cache misses in the vector unit are taken one at a time,
+so working sets are kept small and reused.)
 
 ## The renderer
 
@@ -48,41 +65,66 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
 - **Recorded, prepared, drawn.** A draw (`DIP`) is only recorded, on the game's thread: its
   geometry (a dynamic mesh's, which the game rewrites between draws, copied) and the state
   it was drawn under -- the matrix, the lights and the eye in the model's space, material,
-  fog, texture, render states. At the end of the frame every drawing thread (three: the
-  game's and two of the frontend's, `plat_parallel`) takes recorded draws in turn and makes
-  their faces: positions first, faces off the screen or facing away rejected before
-  anything else is done for them; the rest lit, clipped against the near plane (and a guard
-  band only when needed), and set up as planes (1/w, u/w, v/w, the light, the colour). The
-  commands are stitched back in the game's order and drawn by the threads in bands of 8
-  rows, each band in the thread's own scratch in cache (colour and depth cleared there; the
-  depth never reaches memory) and its colour written once, straight into the window's
-  buffer. The picture is the one a single thread would draw.
-- **Perspective-correct** texturing, a **depth** buffer (1/w), the trapezoid warp of room
-  quads (the GL path's projective `texCoord.zw`), alpha test, five blends, RGBA textures.
+  fog, texture, render states. At the end of the frame the draws are PREPARED by the three
+  drawing threads (the game's and two of the frontend's, `plat_parallel`) in parts of 128
+  triangles: a part's window of vertices (the game's meshes keep a face's vertices together,
+  ~35 of them) transformed, projected and lit by the vector unit 32 at a time into a
+  per-thread scratch; its triangles rejected 32 at a time (behind the eye, off the scissor,
+  facing away: gathers, masks, `vcompress`); the rest clipped against the near plane (and a
+  guard band only when needed) and set up as planes (1/w, u/w, v/w, the light, the colour).
+  The commands are stitched back in the game's order, BINNED to bands of 8 rows, and
+  DRAWN by the threads a band at a time, each band in the thread's own scratch in cache
+  (colour and depth cleared there; the depth never reaches memory) and its colour written
+  once, straight into the window's buffer. The picture is the one a single thread would draw.
+- **A triangle's pixels in a band, all at once.** Not row by row (a row is ~25 pixels, and
+  most steps would be part-empty): every pixel it covers in the band goes into a list, with
+  its colour and depth copied in from the band's rows (a run at a time, loads in a row); the
+  pipeline runs over the list 32 pixels a step; the results go back. A triangle with fewer
+  than 4 pixels in the band is drawn by the scalar code, the same steps a pixel at a time.
+- **Tiles as RGBA mip chains** (`mipmap`, on by default), made from the 8-bit tiles and the
+  palette as the level loads, on all the threads: each texel stored with its right-hand
+  neighbour (two gathers a bilinear sample), a hole's colour its neighbours' (no dark edges;
+  the alpha is filtered and tested), one level per triangle in a band (the texture's rate of
+  change, GL's rule). A sample is kept inside the face's own texture in the page (the page's
+  textures are unpadded: else every face edge had a line of its neighbour's colour).
+- **Perspective-correct** texturing, a **depth** buffer (1/w; 1 - z/w where a projection
+  has no perspective), the trapezoid warp of room quads (the GL path's projective
+  `texCoord.zw`), alpha test, five blends -- every kind of pixel by the vector unit.
 - **The light is the GL shaders'** (`shaders/compose.glsl` without shadows): the diffuse,
   an entity's ambient and four lights, a room's own light and three, a sprite's toward the
-  eye, the fog. A pixel's colour is one lookup in a **lit palette** (the palette at 64
-  light levels, the light 2 x 2-dithered into its level); a coloured fog (mist, sand, the
-  water's) is mixed per pixel.
-- **Bilinear filtering** (`filter`, on by default) of tiles, the title's picture and the
-  videos; the nearest texel decides a tile's hole (index 0).
-- **The vector unit** draws the spans that are most of a frame (a tile opaque and depth-
-  tested; an RGBA texture opaque or blended), 32 pixels a step: gathers for the texels and
-  the lit palette, `vfrec7` and two Newton steps for 1/w. The kernel saves a thread's vector
-  state since this port (`system/core/context.S`).
+  eye, the fog; a channel of the texture times it (a saturating multiply a byte: no lit
+  palettes, no banding); a water room's colours tinted; a coloured fog mixed per pixel.
+- **Bilinear filtering** (`filter`, on by default) a byte at a time: four 7-bit weights,
+  widening multiply-adds. A tile's alpha is filtered and tested (half and more drawn), so a
+  leaf's or a grate's edge is sharp however close; but a room's blended face lying flat --
+  the water's surface -- blends by its filtered alpha, as the GL path: its sparkles fade.
 - **The blob shadows** and **the inventory over the blurred, grayed game** (the GL path's;
-  the FFP had neither): `level.h` and `inventory.h`, marked `HIRAV:`.
+  the FFP had neither): `level.h` and `inventory.h`, marked `HIRAV:`. The background is made
+  as the inventory opens, every step on all the threads (~4.4 ms).
 
-Measured on the Blackhole at 640 x 480, filtered (the console has it every 5 s): Level 1's
-start, the frame ~5 ms; Level 2 (Vilcabamba, ~3900 faces, a quarter drawn) 8-9 ms -- the
-faces ~2 ms and the pixels ~6 ms on three harts. The span benchmark (`bench = on`): the
-vector tile span 11 cycles a pixel on long spans, 20 on 16-pixel ones; scalar 26.
+Measured on the Blackhole at 640 x 480, filtered and mip-mapped (the console has it every
+5 s): Level 2 (Vilcabamba), a frame ~6 ms -- recorded ~0.5 ms (the game's thread),
+prepared ~1.05 ms, drawn ~4.4 ms on three harts. A filtered tile pixel ~23 cycles on a long
+row (`bench`); a frame redrawn on one thread, whole and in parts (`replay = N`).
 
-The sound: the game's mixer (`Sound::fill`, 44.1 kHz stereo, its own lock) is run by an
-audio thread every 4 ms for what keeps the ring three display frames ahead, and stretched
-to the machine's 48 kHz (linear interpolation, the phase carried across blocks). The game's
-mutexes are recursive, as pthreads' are on its other platforms; `usys::Mutex` is not, so
-the frontend adds an owner and a count (`plat_mutex_*`).
+## The sound
+
+The game's mixer (`Sound::fill`, 44.1 kHz stereo, its own lock) is run by an audio thread
+every 4 ms for what keeps the ring three display frames ahead, and stretched to the
+machine's 48 kHz by the vector unit (32 frames at a time, the two around each gathered as
+words). A music track is decoded from its file as it plays (`sound.h`, HIRAV), not read
+whole at the cue (the game stopped for it). The sound costs ~2.5% of a hart, ~4% while
+music plays (half of that Vorbis). The game's mutexes are recursive, as pthreads' are on its
+other platforms; `usys::Mutex` is not, so the frontend adds an owner and a count
+(`plat_mutex_*`).
+
+## The stall watch
+
+Each thread says what it is doing (`plat_doing`/`plat_done`: the game's step, preparing,
+the bands, a file opened or read, a lock waited for). A thread of its own notes them all
+when no picture has come for 50 ms (two display frames dropped), and again every 50 ms
+while it lasts; the gap and what was seen are logged with the next picture
+(`openlara: stall: ...`), or at once after 1 s (a hang: `openlara: no picture for ...`).
 
 ## Changes to upstream
 
@@ -93,14 +135,18 @@ Every one is marked `HIRAV:` in the source.
 - `inventory.h`: the title's quad not scaled by 1/32767 (the PSP's GPU reads 16-bit
   coordinates normalised; ours, as GL, as they are); the in-game inventory's background
   captured from the last frame, and drawn.
-- `level.h`: the blob shadows drawn.
+- `level.h`: the blob shadows drawn; every tile's mip chain made as the level loads.
+- `sound.h`: a music track decoded from its file as it plays.
+- `video.h`: the frame copied by the vector unit.
 
 ## Running it
 
 From the Launcher, or `hirav-remote launch /sd/apps/OpenLara.app [LEVEL]` (LEVEL: a path
 under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--seconds N` (a
 report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
-(640x480), `scale`, `filter`, and for measuring `threads`, `vector`, `bench`. Every five
+(640x480), `scale`, `filter`, `mipmap`, and for measuring `threads`, `vector`, `bench`,
+`replay = N` (frame N redrawn on one thread, whole and in parts: the game stops for it) and
+`dump = N` (frame N's draws, a line each). Every five
 seconds the console has what a picture took (the game's step, the drawing, the waits for a
 free buffer), and the renderer's own line: the draws by kind, the faces kept, culled and
 clipped, and the time recording, preparing and drawing.
