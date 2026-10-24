@@ -2336,6 +2336,11 @@ struct Level : IGame {
             }
 
             Sound::listener[0].underwater = (volWater == 1.0f);
+        #ifdef _OS_HIRAV
+            // HIRAV: Lara under water muffles the sound too, the camera above the surface or not
+            if (players[0] && players[0]->stand == Character::STAND_UNDERWATER)
+                Sound::listener[0].underwater = true;
+        #endif
 
             volTrack = 1.0f;
         }

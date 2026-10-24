@@ -119,6 +119,14 @@ namespace Sound {
                     process(frames[i].R, buffer[1], freq);
                 }
             }
+
+        #ifdef _OS_HIRAV
+            // HIRAV: started where the sound is (its first frame in every stage), not from what
+            // the filter held when it last ran: no click as it comes on
+            void prime(const FrameHI &f) {
+                for (int k = 0; k < 4; k++) { buffer[0][k] = float(f.L); buffer[1][k] = float(f.R); }
+            }
+        #endif
         };
 
         struct Reverberation {
@@ -1225,6 +1233,19 @@ namespace Sound {
         {
             renderChannels(result, count, false);
 
+        #ifdef _OS_HIRAV
+            // HIRAV: under water the sound is muffled (the low-pass), with the reverberation on
+            // or off -- it is the water, not the room
+            static bool wasUnder = false;
+            if (listener[0].underwater)
+            {
+                if (!wasUnder) lowPass.prime(result[0]);
+                lowPass.process(result, count, SND_LOWPASS_FREQ);
+            }
+            wasUnder = listener[0].underwater;
+            if (Core::settings.audio.reverb)
+                reverb.process(result, count);
+        #else
             if (Core::settings.audio.reverb)
             {
                 if (listener[0].underwater)
@@ -1233,6 +1254,7 @@ namespace Sound {
                 }
                 reverb.process(result, count);
             }
+        #endif
         }
 
         if (Core::settings.audio.music != 0)
