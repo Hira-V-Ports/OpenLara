@@ -59,8 +59,10 @@ namespace GAPI {
     ColorSW swPaletteGray[256];
     bool    swShading = true;
     Tile8   *curTile;
-    uint16  swShade[256];             // the light (0..255) to a multiplier, 8.8 (initPalette)
-    uint16  swShadeNone[256];         // shading off: 1.0 whatever the light
+    // THE LIT PALETTES (raster.h): each palette (colour, water, gray) at the 64 light
+    // levels, shaded by the level's own curve or not at all (setShading(false)):
+    // swLit[palette][shaded], each ra::kLevels x 256, built by initPalette.
+    uint32  *swLit[3][2];
 
     uint8 ambient;
     int32 lightsCount;
@@ -168,8 +170,13 @@ namespace GAPI {
     int     cullMode, blendMode;
     bool    depthTest = true, depthWrite = true, alphaTest = false, colorWrite = true;
     bool    offscreen = false;            // a texture is the target: the GL path's effects, not drawn
-    ColorSW *swColor;                     // the frontend's picture (ol_render)
-    float   *swDepth;
+    ColorSW *swColor;                     // the frontend's picture (ol_render): the window's buffer
+    int     swPitch;                      // its pixels a row
+    // each drawing thread's band in cache (raster.h): colour and depth, kBandRows rows
+    static const int kBandRows = 8;
+    uint32  **swScratchColor = NULL;
+    float   **swScratchDepth = NULL;
+    int     swScratchCount = 0, swScratchWidth = 0;
     short4  swClipRect;                   // the scissor: x0, y0, x1, y1, rows from the top
     short4  swViewport;                   // x, y, w, h, GL's: y from the bottom
     uint32  clearColor = 0xFF000000u;
@@ -222,33 +229,65 @@ namespace GAPI {
         int       bands;
     };
 
-    void drawBand(void *ctx, int part) {
+    void drawBand(void *ctx, int part, int worker) {
         Flush &fl = *static_cast<Flush*>(ctx);
         const int y0 = part * fl.frame.band_rows;
         int y1 = y0 + fl.frame.band_rows;
         if (y1 > fl.frame.height) y1 = fl.frame.height;
-        if (y0 < y1) ra::draw_band(fl.frame, y0, y1);
+        if (y0 < y1) ra::draw_band(fl.frame, y0, y1, worker);
+    }
+
+    void scratch() {
+        const int n = plat_workers();
+        if (n == swScratchCount && Core::width == swScratchWidth) return;
+        for (int i = 0; i < swScratchCount; i++) {
+            delete[] swScratchColor[i];
+            delete[] swScratchDepth[i];
+        }
+        delete[] swScratchColor;
+        delete[] swScratchDepth;
+        swScratchCount = n;
+        swScratchWidth = Core::width;
+        swScratchColor = new uint32*[n];
+        swScratchDepth = new float*[n];
+        for (int i = 0; i < n; i++) {
+            swScratchColor[i] = new uint32[kBandRows * Core::width];
+            swScratchDepth[i] = new float[kBandRows * Core::width];
+        }
     }
 
     // What reached the rasterizer, every 300 frames: draws by mode and what became of them.
-    struct Stats { int frames, dips[4], dropped, tris, culled, clipped, cmds; } stats;
+    struct Stats { int frames, dips[4], dropped, tris, culled, clipped, cmds; uint64 frontUs, rasterUs, frameStart; } stats;
 
     void flush() {
         if (++stats.frames % 300 == 0) {
             char line[200];
-            snprintf(line, sizeof(line), "gapi: last frame: draws tile %d flat %d rgba %d none %d; %d triangles (%d culled, %d clipped), %d commands",
-                     stats.dips[0], stats.dips[1], stats.dips[2], stats.dips[3], frameTriCount, stats.culled, stats.clipped, frameCmdCount);
+            snprintf(line, sizeof(line), "gapi: last frame: draws tile %d flat %d rgba %d none %d; %d triangles (%d culled, %d clipped), %d commands; "
+                     "a frame: the list %d us, the pixels %d us",
+                     stats.dips[0], stats.dips[1], stats.dips[2], stats.dips[3], frameTriCount, stats.culled, stats.clipped, frameCmdCount,
+                     int(stats.frontUs / 300), int(stats.rasterUs / 300));
             plat_log(line);
+            snprintf(line, sizeof(line), "gapi: a frame: %d rows of triangles, %d spans, %d pixels covered (%.2f a screen pixel)",
+                     int(ra::g_rows / 300), int(ra::g_spans / 300), int(ra::g_span_px / 300),
+                     double(ra::g_span_px) / 300.0 / double(Core::width * Core::height));
+            plat_log(line);
+            ra::g_rows = ra::g_spans = ra::g_span_px = 0;
+            stats.frontUs = stats.rasterUs = 0;
         }
+        const uint64 t0 = plat_time_us();
+        stats.frontUs += t0 - stats.frameStart;
         memset(stats.dips, 0, sizeof(stats.dips));
         stats.culled = stats.clipped = 0;
-        if (!frameCmdCount || !swColor || !swDepth) {
+        if (!frameCmdCount || !swColor) {
             frameCmdCount = frameTriCount = 0;
             return;
         }
+        scratch();
         Flush fl;
         fl.frame.color  = swColor;
-        fl.frame.depth  = swDepth;
+        fl.frame.stride = swPitch;
+        fl.frame.scolor = swScratchColor;
+        fl.frame.sdepth = swScratchDepth;
         fl.frame.width  = Core::width;
         fl.frame.height = Core::height;
         fl.frame.cmds   = frameCmds;
@@ -256,31 +295,39 @@ namespace GAPI {
         fl.frame.tris   = frameTris;
         // bands of 8 rows, many more than threads: a thread that finishes early
         // takes the next, so a band of sky does not leave one idle
-        fl.frame.band_rows = 8;
-        fl.bands = (Core::height + 7) / 8;
+        fl.frame.band_rows = kBandRows;
+        fl.bands = (Core::height + kBandRows - 1) / kBandRows;
         plat_parallel(drawBand, &fl, fl.bands);
+        stats.rasterUs += plat_time_us() - t0;
         frameCmdCount = frameTriCount = 0;
     }
 
 // ---- the device -------------------------------------------------------------------
     void init() {
         LOG("Renderer : %s\n", "Hira-V (perspective-correct, depth, RVV, banded over the harts)");
-        swDepth = NULL;
         support.texNPOT = true;
-        for (int i = 0; i < 256; i++) swShadeNone[i] = 256;
-        for (int i = 0; i < 256; i++) swShade[i] = uint16(i + 1);
+        for (int p = 0; p < 3; p++)
+            for (int s = 0; s < 2; s++) {
+                swLit[p][s] = new uint32[ra::kLevels * 256];
+                memset(swLit[p][s], 0, sizeof(uint32) * ra::kLevels * 256);
+            }
     }
 
     void deinit() {
-        delete[] swDepth;
+        for (int p = 0; p < 3; p++)
+            for (int s = 0; s < 2; s++)
+                delete[] swLit[p][s];
+        for (int i = 0; i < swScratchCount; i++) {
+            delete[] swScratchColor[i];
+            delete[] swScratchDepth[i];
+        }
+        delete[] swScratchColor;
+        delete[] swScratchDepth;
         delete[] frameTris;
         delete[] frameCmds;
     }
 
     void resize() {
-        delete[] swDepth;
-        swDepth = new float[Core::width * Core::height];
-        memset(swDepth, 0, sizeof(float) * Core::width * Core::height);
         swClipRect = short4(0, 0, Core::width, Core::height);
         swViewport = short4(0, 0, Core::width, Core::height);
     }
@@ -302,9 +349,9 @@ namespace GAPI {
     }
 
     bool beginFrame() {
+        stats.frameStart = plat_time_us();
         frameCmdCount = frameTriCount = 0;
         offscreen = false;
-        pushClear(false, true);                    // the depth, whatever the game asks for
         return true;
     }
 
@@ -453,7 +500,7 @@ namespace GAPI {
         ra::Blend     blend;
         uint8         flags;
         const void    *tex;
-        const uint32  *pal;
+        const uint32  *lit;
         uint16        tw, th;
         bool          warp;
         short4        clip;
@@ -478,7 +525,15 @@ namespace GAPI {
         if (y0 >= y1 || ceilf(maxX - 0.5f) <= d.clip.x || ceilf(minX - 0.5f) >= d.clip.z) { stats.clipped++; return; }
 
         ra::Tri &t = pushTri();
-        for (int i = 0; i < 3; i++) { t.x[i] = sx[i]; t.y[i] = sy[i]; }
+        for (int i = 0; i < 3; i++) {
+            const int j = i == 2 ? 0 : i + 1;
+            const float dy = sy[j] - sy[i];
+            t.x[i]  = sx[i];
+            t.y[i]  = sy[i];
+            t.s[i]  = dy != 0.0f ? (sx[j] - sx[i]) / dy : 0.0f;
+            t.lo[i] = min(sy[i], sy[j]);
+            t.hi[i] = max(sy[i], sy[j]);
+        }
         t.y0 = int16(y0);  t.y1 = int16(y1);
         t.cx0 = d.clip.x;  t.cy0 = d.clip.y;  t.cx1 = d.clip.z;  t.cy1 = d.clip.w;
         t.mode  = d.mode;
@@ -486,8 +541,7 @@ namespace GAPI {
         t.flags = d.flags;
         t.flat  = flat;
         t.tex   = d.tex;
-        t.pal   = d.pal;
-        t.shade = swShading ? swShade : swShadeNone;
+        t.lit   = d.lit;
         t.tw    = d.tw;
         t.th    = d.th;
         const float inv = 1.0f / det;
@@ -534,7 +588,8 @@ namespace GAPI {
             return;
         }
         stats.dips[d.mode]++;
-        d.pal  = swPalette;
+        // the lit palette: the room's palette (setPalette), shaded or not (setShading)
+        d.lit  = swLit[swPalette == swPaletteWater ? 1 : swPalette == swPaletteGray ? 2 : 0][swShading ? 1 : 0];
         d.tw   = d.mode == ra::RGBA ? uint16(tex->width)  : 256;
         d.th   = d.mode == ra::RGBA ? uint16(tex->height) : 256;
         switch (blendMode) {
@@ -598,7 +653,7 @@ namespace GAPI {
                 o.r = float(v.light.x);  o.g = float(v.light.y);  o.b = float(v.light.z);
                 o.a = float(v.light.w) * alphaMat;
             } else {
-                o.l = swShading ? lighting(v, c.w) : 255.0f;    // unshaded: swShadeNone, 1.0 whatever the light
+                o.l = swShading ? lighting(v, c.w) : 255.0f;    // unshaded: swLit[][0], the palette as it is
                 o.r = o.g = o.b = 255.0f;
                 o.a = float(v.light.w) * alphaMat;
             }
@@ -686,13 +741,26 @@ namespace GAPI {
             }
             level[L] = sumIn > 0.0f ? sumOut / sumIn : 1.0f;
         }
-        // the old renderer's mapping: light 255 is level 0, each level 8 of light
-        for (int l = 0; l < 256; l++) {
-            const float f = float(255 - l) / 8.0f;
-            const int   L = min(30, int(f));
-            const float t = f - float(L);
-            const float k = level[L] + (level[L + 1] - level[L]) * t;
-            swShade[l] = uint16(clamp(k * 256.0f + 0.5f, 0.0f, 1023.0f));
+        // the lit palettes: light l (0..255) is the table's level l >> 2 (its middle,
+        // l = 4 L + 1.5), mapped as the old renderer did -- light 255 is the shading
+        // table's level 0, each of its levels 8 of light -- and between its levels a
+        // straight line
+        const ColorSW *pals[3] = { swPaletteColor, swPaletteWater, swPaletteGray };
+        for (int L = 0; L < ra::kLevels; L++) {
+            const float light = float(L) * 4.0f + 1.5f;
+            const float f = (255.0f - light) / 8.0f;
+            const int   i = min(30, int(f));
+            const float k = level[i] + (level[i + 1] - level[i]) * (f - float(i));
+            const uint32 m = uint32(clamp(k * 256.0f + 0.5f, 0.0f, 1023.0f));
+            for (int p = 0; p < 3; p++)
+                for (int c = 0; c < 256; c++) {
+                    const uint32 src = pals[p][c];
+                    const uint32 r = min(255u, ((src & 0xFF) * m) >> 8);
+                    const uint32 g = min(255u, (((src >> 8) & 0xFF) * m) >> 8);
+                    const uint32 b = min(255u, (((src >> 16) & 0xFF) * m) >> 8);
+                    swLit[p][1][L * 256 + c] = 0xFF000000u | (b << 16) | (g << 8) | r;
+                    swLit[p][0][L * 256 + c] = src;
+                }
         }
         char line[160];
         snprintf(line, sizeof(line), "gapi: the shading table's levels 0, 8, 16, 24, 31: %.2f %.2f %.2f %.2f %.2f",
@@ -712,7 +780,7 @@ namespace GAPI {
 
     vec4 copyPixel(int x, int y) {
         if (!swColor || x < 0 || y < 0 || x >= Core::width || y >= Core::height) return vec4(0.0f);
-        const uint32 c = swColor[y * Core::width + x];
+        const uint32 c = swColor[y * swPitch + x];
         return vec4(float(c & 0xFF), float((c >> 8) & 0xFF), float((c >> 16) & 0xFF), 255.0f) * (1.0f / 255.0f);
     }
 }

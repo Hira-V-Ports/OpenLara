@@ -24,7 +24,7 @@ int  ol_init(const char *content, const char *save, int w, int h, const char *le
 int  ol_update(void);
 // The picture into `pixels` (RGBA8888, R in the low byte: the canvas's order),
 // `pitch` pixels from one row to the next.
-void ol_render(uint32_t *pixels, int pitch);
+void ol_render(uint32_t *pixels, int pitch);   // straight into the window's buffer
 // A key (OL_KEY_*), down or up.
 void ol_key(int key, int down);
 // Every key let go (the window lost the focus).
@@ -49,14 +49,18 @@ enum {
 
 // ---- the frontend's ----------------------------------------------------------
 uint32_t plat_ticks_ms(void);           // a monotonic clock
+uint64_t plat_time_us(void);            // the same, in microseconds
+int      plat_setting(const char *key, int dflt);   // an integer from the app's settings (on/off: 1/0)
 void     plat_log(const char *line);    // one line to the console (no newline)
 void    *plat_mutex_new(void);          // a recursive mutex
 void     plat_mutex_free(void *m);
 void     plat_mutex_lock(void *m);
 void     plat_mutex_unlock(void *m);
-// fn(ctx, part) for every part in [0, parts), on the frontend's threads and this
-// one at once, each part once; returns when all are done.
-void     plat_parallel(void (*fn)(void *ctx, int part), void *ctx, int parts);
+// fn(ctx, part, worker) for every part in [0, parts), on the frontend's threads and
+// this one at once, each part once; worker (0 .. plat_workers() - 1) says which
+// thread runs it. Returns when all are done.
+void     plat_parallel(void (*fn)(void *ctx, int part, int worker), void *ctx, int parts);
+int      plat_workers(void);
 
 #ifdef __cplusplus
 }

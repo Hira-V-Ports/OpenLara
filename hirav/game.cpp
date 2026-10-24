@@ -36,6 +36,8 @@ int ol_init(const char *content, const char *save, int w, int h, const char *lev
 	Core::height = h;
 	Core::defLang = 0;
 
+	ra::g_vector = plat_setting("vector", 1) != 0;
+	if (plat_setting("bench", 0)) ra::bench(plat_log);
 	Game::init(level);
 	GAPI::resize();
 	return 0;
@@ -45,8 +47,8 @@ int ol_update(void) { return Game::update() ? 1 : 0; }
 
 void ol_render(uint32_t *pixels, int pitch)
 {
-	(void)pitch;                       // the renderer's rows are Core::width apart
 	GAPI::swColor = pixels;
+	GAPI::swPitch = pitch;
 	Game::render();
 }
 

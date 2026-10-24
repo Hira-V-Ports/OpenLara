@@ -13,25 +13,34 @@
 //
 // THE PIXEL PIPELINE, per triangle (Tri::mode):
 //   TILE     a texel of an 8-bit tile (the level's textures, 256 x 256), index 0
-//            transparent; through the triangle's palette (RGBA8888, the room's:
-//            normal or underwater), times the light
+//            transparent; its colour at the pixel's light from the LIT PALETTE
 //   FLAT     one palette index for the whole triangle (the level's untextured
-//            faces), times the light
+//            faces), likewise
 //   RGBA     a texel of an RGBA8888 texture (the title's picture, the video's
 //            frames), times the vertex colour; alpha tested when asked
-// then the depth test (1/w, nearer is larger, 0 is "nothing drawn"), the blend,
-// and the writes. Texture coordinates are perspective-correct: u/w and v/w are
+// then the depth test (1/w: nearer is larger, 0 is nothing drawn), the blend, and
+// the writes.
+//
+// A BAND IS DRAWN IN CACHE: into its thread's scratch -- the band's rows of colour
+// and depth, a few KiB, cleared there -- and only its finished colour is written
+// out, once, to the destination (the window's own buffer). The depth never
+// reaches memory, and the picture is never copied again. Texture coordinates are perspective-correct: u/w and v/w are
 // planes, divided by the 1/w plane at every pixel.
 //
 // THE LIGHT is the game's own FFP model (the old software renderer's, gapi/sw.h):
 // a vertex's intensity 0..255 -- its static light times the ambient, plus the
-// dynamic lights, faded with distance -- interpolated over the face, and turned
-// into a multiplier by Frame::shade, which the front end builds from the level's
-// own 32-level shading table: the original game's brightness curve, without its
-// 32 steps.
+// dynamic lights, faded with distance -- interpolated over the face. A LIT
+// PALETTE is the palette at 64 levels of it (kLevels x 256 RGBA8888: the front
+// end builds one for each palette and shading, from the brightness curve it
+// measures in the level's own 32-level shading table), so a pixel's colour is
+// one lookup: lit[level << 8 | index]. The level is the light's top 6 bits after
+// a 2 x 2 ordered dither of its bottom 2, so a gradient keeps all 256 steps to
+// the eye.
 #include <stdint.h>
 
 namespace ra {
+
+constexpr int kLevels = 64;               // light levels a lit palette has
 
 enum Mode : uint8_t { TILE = 0, FLAT = 1, RGBA = 2 };
 enum Blend : uint8_t { B_NONE = 0, B_ALPHA, B_ADD, B_MULT, B_PREMULT };
@@ -40,16 +49,19 @@ enum Flags : uint8_t {
 	F_DEPTH_WRITE = 2,
 	F_ALPHA_TEST  = 4,
 	F_COLOR_WRITE = 8,
-	F_WARP        = 16,       // the texture is warped (qu, qv): u = (u/w) / (qu/w)
+	F_WARP        = 16,       // the texture is warped (qu, qv): u = (u qu/w) / (qu/w)
 };
 
-// A plane over the screen: value(x, y) = a + bx * x + by * y, at pixel centres
-// (x + 0.5, y + 0.5) folded into a.
+// A plane over the screen: value(x, y) = a + bx * x + by * y at pixel (x, y), its
+// centre (x + 0.5, y + 0.5) folded into a.
 struct Plane { float a, bx, by; };
 
 struct Tri {
-	// the edges, for finding a row's span: the three vertices on the screen
+	// the edges, for finding a row's span: the three vertices on the screen, and
+	// each edge's slope (x a row) and rows (centres in [lo, hi)) -- set up once,
+	// not by every band
 	float x[3], y[3];
+	float s[3], lo[3], hi[3];
 	int16_t y0, y1;              // the rows it covers: [y0, y1)
 	int16_t cx0, cy0, cx1, cy1;  // the scissor: [cx0, cx1) x [cy0, cy1)
 	Mode  mode;
@@ -62,8 +74,7 @@ struct Tri {
 	Plane l;                     // TILE, FLAT: the light, 0..255 (screen-linear)
 	Plane r, g, b, a;            // RGBA: the vertex colour, 0..255 (screen-linear); the alpha for every mode
 	const void *tex;             // TILE: 64 KiB of indices; RGBA: tw x th of RGBA8888
-	const uint32_t *pal;         // TILE, FLAT: 256 RGBA8888
-	const uint16_t *shade;       // TILE, FLAT: the light 0..255 to a multiplier, 8.8 (256 = 1.0)
+	const uint32_t *lit;         // TILE, FLAT: the lit palette, kLevels x 256 RGBA8888
 	uint16_t tw, th;             // RGBA: the texture's size (powers of two are not assumed)
 };
 
@@ -77,19 +88,28 @@ struct Cmd {
 };
 
 struct Frame {
-	uint32_t *color;             // width x height, RGBA8888, `width` pixels a row
-	float    *depth;             // width x height, 1/w (0: far)
+	uint32_t *color;             // the destination: width x height RGBA8888, `stride` pixels a row
+	int stride;
+	uint32_t *const *scolor;     // each thread's scratch: band_rows x width of colour,
+	float *const *sdepth;        // and of depth
 	int width, height;
 	const Cmd *cmds;  int ncmds;
 	const Tri *tris;
 	int band_rows;               // rows a band
 };
 
-// Draw rows [y0, y1) of the frame: every command, in order, clipped to them.
-void draw_band(const Frame &f, int y0, int y1);
+// Whether the spans are the vector unit's (the `vector` setting; on by default).
+extern bool g_vector;
+// Counted as the frame is drawn (exact with one thread; with more, close).
+extern uint64_t g_spans, g_span_px, g_rows;
 
-// For the self-test: one row of a TILE triangle by the scalar span or the vector one.
-void check_span(const Frame &f, const Tri &t, int y, int x0, int x1, bool vector);
+// Draw rows [y0, y1) of the frame (at most band_rows of them): every command, in
+// order, clipped to them, in thread `worker`'s scratch; then out to the destination.
+void draw_band(const Frame &f, int y0, int y1, int worker);
+
+// The span benchmark (the `bench` setting): cycles a pixel of the common span,
+// long and short, by the vector unit and by the scalar code, to `log`.
+void bench(void (*log)(const char *));
 
 }  // namespace ra
 

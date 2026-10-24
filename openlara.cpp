@@ -31,11 +31,10 @@
 //   scale = auto                  the picture 1 to 4 times as big (auto: as big
 //                                 as fits, up to 3); --1x .. --4x win over it
 //
-// THE PICTURE is the canvas's own RGBA8888 (the renderer's palette is built in
-// that order: hirav's CONV_COLOR in openlara/gapi/sw.h), drawn into the heap and
-// copied into a free buffer of three; bigger is the window manager's magnify
-// (WM_MAGNIFY -- the GPU draws each pixel N x N), so only the game's own pixels
-// are ever copied.
+// THE PICTURE is the canvas's own RGBA8888, drawn straight into a free one of the
+// window's three buffers (hirav/raster.cpp writes each band there once, from
+// cache); bigger is the window manager's magnify (WM_MAGNIFY -- the GPU draws each
+// pixel N x N).
 //
 // THE DRAWING is the rasterizer's (hirav/raster.cpp), in bands of rows: this
 // thread and two more take bands until none is left (plat_parallel), so a frame
@@ -87,15 +86,14 @@ u32  g_scale = 1;
 const Args *g_args = nullptr;
 u32  g_gw = 320, g_gh = 240;              // the game's picture
 u32  g_ox = 0, g_oy = 0;                  // where it is in the client
-u32 *g_picture = nullptr;                 // the game draws here
 ucfg::Cfg g_config;
 ucfg::State *g_state = nullptr;
 
-// Measured: a picture's game step, its drawing, the copy, the waits.
+// Measured: a picture's game step, its drawing, the waits for a buffer.
 u32 g_presents = 0, g_waits = 0;
-u64 g_update_us = 0, g_render_us = 0, g_copy_us = 0, g_wait_us = 0;
+u64 g_update_us = 0, g_render_us = 0, g_wait_us = 0;
 u32 g_span_pictures = 0;
-u64 g_span_update_us = 0, g_span_render_us = 0, g_span_copy_us = 0, g_span_wait_us = 0;
+u64 g_span_update_us = 0, g_span_render_us = 0, g_span_wait_us = 0;
 u32 g_span_render_max = 0;
 Clock g_span_start{};
 bool g_span_started = false;
@@ -289,8 +287,10 @@ bool open_window()
     return true;
 }
 
-// The game's picture into a free buffer, and shown.
-void present()
+// A buffer of the window's free to draw into (waiting for one if all three are
+// shown or queued), or kBuffers if the window has gone. The game draws straight
+// into it (ol_render): there is no copy.
+u32 acquire()
 {
     events(false);
     u32 b;
@@ -299,21 +299,19 @@ void present()
     {
         ++g_waits;
         events(true);
-        if (g_win < 0) return;
+        if (g_win < 0) return kBuffers;
     }
     const u32 wait = us_between(w0, clock());
     g_wait_us += wait;
     g_span_wait_us += wait;
-    const Clock t0 = clock();
-    u8 *const base = g_canvas + b * g_stride * g_ch + g_oy * g_stride + g_ox * 4;
-    const u32 rows = g_gh <= g_ch ? g_gh : g_ch, cols = g_gw <= g_cw ? g_gw : g_cw;
-    if (g_stride == g_gw * 4 && cols == g_gw)
-        memcpy(base, g_picture, rows * g_stride);
-    else
-        for (u32 y = 0; y < rows; ++y) memcpy(base + y * g_stride, g_picture + y * g_gw, cols * 4);
-    const u32 copy = us_between(t0, clock());
-    g_copy_us += copy;
-    g_span_copy_us += copy;
+    return b;
+}
+
+// Where the game's picture goes in buffer b, and its rows' distance in pixels
+u32 *picture_in(u32 b) { return reinterpret_cast<u32 *>(g_canvas + b * g_stride * g_ch + g_oy * g_stride + g_ox * 4); }
+
+void present(u32 b)
+{
     if (wm_present(g_win, b, g_canvas_id) == 0)
         g_queue[g_queued++] = b;
     ++g_presents;
@@ -335,8 +333,8 @@ void close_all()
     }
     if (g_presents)
         Line().s("openlara: ").d(g_presents).s(" pictures: the game ").d(u32(g_update_us / g_presents))
-              .s(" us each, the drawing ").d(u32(g_render_us / g_presents)).s(" us, the copy ")
-              .d(u32(g_copy_us / g_presents)).s(" us, ").d(g_waits).s(" waits for a buffer").out();
+              .s(" us each, the drawing ").d(u32(g_render_us / g_presents)).s(" us, ")
+              .d(g_waits).s(" waits for a buffer").out();
 }
 
 // ---------------------------------------------------------------------------
@@ -499,7 +497,24 @@ uint32_t plat_ticks_ms(void)
     return c.per_us ? u32(c.ticks / c.per_us / 1000u) : 0u;
 }
 
+uint64_t plat_time_us(void)
+{
+    const Clock c = clock();
+    return c.per_us ? c.ticks / c.per_us : 0u;
+}
+
 void plat_log(const char *line) { Line().s(line).out(); }
+
+int plat_setting(const char *key, int dflt)
+{
+    char v[16] = {};
+    if (!g_config.get(key, v, sizeof v)) return dflt;
+    if (!strcmp(v, "on") || !strcmp(v, "yes")) return 1;
+    if (!strcmp(v, "off") || !strcmp(v, "no")) return 0;
+    int n = 0;
+    for (const char *c = v; *c >= '0' && *c <= '9'; ++c) n = n * 10 + (*c - '0');
+    return v[0] >= '0' && v[0] <= '9' ? n : dflt;
+}
 
 // usys::Mutex is not recursive and the game's are (pthreads' RECURSIVE, as its
 // other platforms make them), so an owner and a count make them so. There are
@@ -542,23 +557,23 @@ void plat_mutex_unlock(void *p)
 // jobs; the caller sleeps on `g_left` until the last part is done. A helper that
 // wakes late finds the parts taken and goes back to sleep.
 constexpr u32 kWorkers = 2, kWorkerStack = 65536;
-void (*volatile g_fn)(void *, int) = nullptr;
+void (*volatile g_fn)(void *, int, int) = nullptr;
 void *volatile g_ctx = nullptr;
 volatile u32 g_parts = 0, g_next = 0, g_left = 0, g_job = 0;
 u32 g_workers = 0;
 
-void take_parts()
+void take_parts(int worker)
 {
     for (;;)
     {
         const u32 p = __atomic_fetch_add(&g_next, 1, __ATOMIC_ACQ_REL);
         if (p >= g_parts) return;
-        g_fn(g_ctx, int(p));
+        g_fn(g_ctx, int(p), worker);
         if (__atomic_sub_fetch(&g_left, 1, __ATOMIC_ACQ_REL) == 0) usys::futex_wake(&g_left, 1);
     }
 }
 
-void worker(u32)
+void worker(u32 id)
 {
     u32 seen = 0;
     for (;;)
@@ -566,14 +581,16 @@ void worker(u32)
         u32 j;
         while ((j = __atomic_load_n(&g_job, __ATOMIC_ACQUIRE)) == seen) usys::futex_wait(&g_job, seen);
         seen = j;
-        take_parts();
+        take_parts(int(id) + 1);
     }
 }
 
-void plat_parallel(void (*fn)(void *ctx, int part), void *ctx, int parts)
+int plat_workers(void) { return int(g_workers) + 1; }
+
+void plat_parallel(void (*fn)(void *ctx, int part, int worker), void *ctx, int parts)
 {
     if (parts <= 0) return;
-    if (!g_workers) { for (int p = 0; p < parts; ++p) fn(ctx, p); return; }
+    if (!g_workers) { for (int p = 0; p < parts; ++p) fn(ctx, p, 0); return; }
     g_fn = fn;
     g_ctx = ctx;
     g_parts = u32(parts);
@@ -581,7 +598,7 @@ void plat_parallel(void (*fn)(void *ctx, int part), void *ctx, int parts)
     __atomic_store_n(&g_next, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_job, 1, __ATOMIC_ACQ_REL);
     usys::futex_wake(&g_job, kWorkers);
-    take_parts();
+    take_parts(0);
     u32 left;
     while ((left = __atomic_load_n(&g_left, __ATOMIC_ACQUIRE)) != 0) usys::futex_wait(&g_left, left);
 }
@@ -624,14 +641,17 @@ int umain(const Args &args)
     Line().s("openlara: data ").s(data).s(", settings and saved games in ").s(save)
           .s(", ").d(g_gw).s(" x ").d(g_gh).out();
 
-    g_picture = static_cast<u32 *>(aligned_alloc(64, g_gw * g_gh * 4));
-    if (!g_picture) { say("no memory for the picture"); return 1; }
-    memset(g_picture, 0, g_gw * g_gh * 4);
     if (!open_window()) return 1;
 
-    for (u32 i = 0; i < kWorkers; ++i)
-        if (thread_spawn(worker, i, kWorkerStack) >= 0) ++g_workers;
-    if (g_workers < kWorkers) Line().s("openlara: ").d(g_workers).s(" drawing threads, not ").d(kWorkers).out();
+    // the drawing's threads: this one and up to kWorkers more (`threads`: 1..3)
+    {
+        const int want = plat_setting("threads", int(kWorkers) + 1) - 1;
+        const u32 helpers = want < 0 ? 0u : want > int(kWorkers) ? kWorkers : u32(want);
+        for (u32 i = 0; i < helpers; ++i)
+            if (thread_spawn(worker, i, kWorkerStack) >= 0) ++g_workers;
+        Line().s("openlara: drawing on ").d(g_workers + 1).s(" threads, the vector unit ")
+              .s(plat_setting("vector", 1) ? "on" : "off").out();
+    }
 
     g_started = clock();
     if (ol_init(data, save, int(g_gw), int(g_gh), level[0] ? level : nullptr) != 0)
@@ -657,12 +677,15 @@ int umain(const Args &args)
         const Clock t1 = clock();
         const u32 upd = us_between(t0, t1);
         if (!fresh) { yield(); continue; }
-        ol_render(g_picture, int(g_gw));
-        const u32 ren = us_between(t1, clock());
+        const u32 b = acquire();
+        if (b == kBuffers) break;
+        const Clock t2 = clock();
+        ol_render(picture_in(b), int(g_stride / 4));
+        const u32 ren = us_between(t2, clock());
         g_update_us += upd;  g_render_us += ren;
         g_span_update_us += upd;  g_span_render_us += ren;
         if (ren > g_span_render_max) g_span_render_max = ren;
-        present();
+        present(b);
         // every 5 s: what a picture took
         ++g_span_pictures;
         if (!g_span_started) { g_span_start = t0; g_span_started = true; }
@@ -672,10 +695,10 @@ int umain(const Args &args)
             const u32 n = g_span_pictures;
             Line().s("openlara: ").d(n).s(" pictures in ").d(span / 1000u).s(" ms: the game ")
                   .d(u32(g_span_update_us / n)).s(" us, the drawing ").d(u32(g_span_render_us / n))
-                  .s(" us (max ").d(g_span_render_max).s("), the copy ").d(u32(g_span_copy_us / n))
-                  .s(" us, waits ").d(u32(g_span_wait_us / 1000u)).s(" ms").out();
+                  .s(" us (max ").d(g_span_render_max).s("), waits for a buffer ")
+                  .d(u32(g_span_wait_us / 1000u)).s(" ms").out();
             g_span_pictures = 0;
-            g_span_update_us = g_span_render_us = g_span_copy_us = g_span_wait_us = 0;
+            g_span_update_us = g_span_render_us = g_span_wait_us = 0;
             g_span_render_max = 0;
             g_span_start = clock();
         }
