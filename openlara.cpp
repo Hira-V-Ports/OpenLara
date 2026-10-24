@@ -52,7 +52,9 @@
 #include "umutex.hpp"
 #include "ui/fit.hpp"
 #include "plat.h"
+#include "lib/ui.hpp"                   // the Picture window (F12): ui.lib, linked at load
 #include <riscv_vector.h>
+#include <stdio.h>
 
 using namespace u;
 
@@ -187,11 +189,133 @@ int game_key(u32 code)
     return OL_KEY_NONE;
 }
 
+// ---------------------------------------------------------------------------
+//  THE PICTURE WINDOW (F12): sliders for the game window's FILTER -- the window
+//  manager's, done by the GPU as it draws the window (usys::WmFilter: a curve, then
+//  a colour matrix); the game draws exactly as before
+// ---------------------------------------------------------------------------
+void game_event(const usys::WmEvent &e);
+struct Setting { const char *name; i32 lo, hi, def, val; };
+Setting g_set[] = {
+    { "Gamma",         0, 100,   0,   0 },     // the curve's strength, %
+    { "Contrast",      0, 200, 100, 100 },     // %, about mid-grey
+    { "Brightness", -100, 100,   0,   0 },     // +-64 levels
+    { "Warmth",     -100, 100,   0,   0 },     // red up and blue down (or the other way), +-15%
+    { "Saturation",    0, 200, 100, 100 },     // %, by Rec. 601 luma
+};
+constexpr i32 kSettings = 5;
+
+i32 rnd(float f) { return f < 0.0f ? -i32(-f + 0.5f) : i32(f + 0.5f); }
+i32 clampi(i32 v, i32 lo, i32 hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// The sliders as a filter: the curve's k; the matrix M = tint x (contrast x saturation), the bias
+// the contrast's pivot and the brightness (scanline: Q2.10, quarter levels)
+void apply_filter()
+{
+    const float ct = float(g_set[1].val) / 100.0f, br = float(g_set[2].val) * 0.64f;
+    const float wm = float(g_set[3].val) / 100.0f, sat = float(g_set[4].val) / 100.0f;
+    const float tint[3] = { 1.0f + 0.15f * wm, 1.0f, 1.0f - 0.15f * wm };
+    const float luma[3] = { 0.299f, 0.587f, 0.114f };
+    usys::WmFilter f{};
+    bool none = g_set[0].val == 0;
+    for (int i = 0; i < 3; ++i) {
+        f.bias[i] = i16(clampi(rnd(4.0f * tint[i] * ((1.0f - ct) * 128.0f + br)), -2048, 2045));
+        none = none && f.bias[i] == 0;
+        for (int j = 0; j < 3; ++j) {
+            const float ms = (i == j ? sat : 0.0f) + (1.0f - sat) * luma[j];
+            f.m[i][j] = i16(clampi(rnd(1024.0f * tint[i] * ct * ms), -2048, 2047));
+            none = none && f.m[i][j] == (i == j ? 1024 : 0);
+        }
+    }
+    f.gamma = u16(g_set[0].val * 1024 / 100);
+    wm_filter(g_win, none ? nullptr : &f);
+}
+
+// A slider: its track, the part up to its value, its knob; dragged or clicked anywhere on it
+struct SliderBar : ui::Canvas {
+    i32 idx;
+    ui::Label *value;
+    explicit SliderBar(i32 i, ui::Label *v) : idx(i), value(v) {}
+    void draw() override { redraw(); }
+    void redraw()
+    {
+        if (!ready()) return;
+        const Setting &st = g_set[idx];
+        const i32 w = width(), h = height(), k = (st.val - st.lo) * (w - 8) / (st.hi - st.lo);
+        fill(0, 0, w, h, ui::Theme::kPane);
+        fill(0, h / 2 - 2, w, 4, ui::Theme::kTrack);
+        fill(0, h / 2 - 2, k + 4, 4, ui::Theme::kAccent);
+        fill(k, 1, 8, h - 2, ui::Theme::kText);
+        char t[16];
+        snprintf(t, sizeof t, "%d", int(st.val));
+        value->set_text(ustr(t));
+    }
+    bool on_mouse(const ui::Mouse &m) override
+    {
+        if (m.kind == ui::MouseKind::Leave || !(m.buttons & 1u)) return m.kind == ui::MouseKind::Down;
+        Setting &st = g_set[idx];
+        const i32 v = clampi(st.lo + rnd(float(m.x - 4) * float(st.hi - st.lo) / float(width() - 8)), st.lo, st.hi);
+        if (v != st.val) { st.val = v; redraw(); apply_filter(); }
+        return true;
+    }
+};
+
+struct Picture final : ui::Window::EventHook, ui::Button::Listener {
+    ui::Window win;
+    ui::Panel *root = nullptr;
+    SliderBar *bars[kSettings] = {};
+    void window_event(const usys::WmEvent &e) override { game_event(e); }     // the game window's
+    void pressed(ui::Button *) override                                      // Reset
+    {
+        for (i32 i = 0; i < kSettings; ++i) { g_set[i].val = g_set[i].def; bars[i]->redraw(); }
+        apply_filter();
+    }
+    bool open()
+    {
+        constexpr i32 W = 330, kRow = 26;
+        const i32 H = kSettings * kRow + 46;
+        if (!win.open("Picture", -1, -1, W, H, ui::Theme::kPane)) return false;
+        root = new ui::Panel();
+        root->set_frame(ui::Rect{0, 0, W, H});
+        for (i32 i = 0; i < kSettings; ++i) {
+            const i32 y = 8 + i * kRow;
+            ui::Label *name = new ui::Label();
+            name->set_text(ustr(g_set[i].name));
+            name->set_frame(ui::Rect{10, y, 90, 20});
+            ui::Label *val = new ui::Label();
+            val->set_right(true);
+            val->set_frame(ui::Rect{W - 52, y, 42, 20});
+            bars[i] = new SliderBar(i, val);
+            bars[i]->set_frame(ui::Rect{104, y + 1, W - 166, 18});
+            root->add(name);  root->add(bars[i]);  root->add(val);
+        }
+        ui::Button *reset = new ui::Button(this, "Reset");
+        reset->set_frame(ui::Rect{W - 90, H - 34, 80, 26});
+        root->add(reset);
+        win.set_root(root);
+        win.set_event_hook(this);
+        return true;
+    }
+};
+Picture *g_picture = nullptr;
+
+void picture_toggle()
+{
+    if (g_picture) {
+        u::wm_destroy(g_picture->win.id());
+        g_picture = nullptr;                   // (its widgets go with the process: a few hundred bytes)
+        return;
+    }
+    g_picture = new Picture();
+    if (!g_picture->open()) { delete g_picture; g_picture = nullptr; }
+}
+
 void key(const usys::WmEvent &e)
 {
     const bool down = e.y & usys::KEY_PRESSED;
     if (e.y & usys::KEY_REPEAT) return;          // the game sees a key held, not its repeats
     const u32 code = usys::key_usage(e.a);
+    if (code == usys::HID_KEY_F12) { if (down) picture_toggle(); return; }    // the Picture window
     if (code < 256) g_down[code] = down;
     const int k = game_key(code);
     if (k == OL_KEY_NONE) return;
@@ -241,28 +365,36 @@ void resized(const usys::WmEvent &e)
     g_shown = -1;
 }
 
+// One of the game window's events
+void game_event(const usys::WmEvent &e)
+{
+    switch (e.type)
+    {
+    case usys::WM_EV_KEY: key(e); break;
+    case usys::WM_EV_SHOWN: on_shown(u32(e.x)); break;
+    case usys::WM_EV_RESIZED: resized(e); break;
+    case usys::WM_EV_CLOSE:
+        close_all();
+        u::exit(0);
+    case usys::WM_EV_FOCUS: if (!e.a) release_all(); break;
+    case usys::WM_EV_LOST: release_all(); break;
+    }
+}
+
+// The events waiting (block: at least one). With the Picture window open, its loop takes
+// them, and hands the game window's back (Picture::window_event).
 void events(bool block)
 {
+    if (g_picture) {
+        if (!g_picture->win.pump(block)) picture_toggle();     // its close box: gone
+        return;
+    }
     usys::WmEvent ev[16];
     for (u32 flags = block ? usys::WM_WAIT_BLOCK : 0u;; flags = 0)
     {
         const i32 n = wm_wait(ev, 16, flags);
         if (n <= 0) return;
-        for (i32 i = 0; i < n; ++i)
-        {
-            const usys::WmEvent &e = ev[i];
-            switch (e.type)
-            {
-            case usys::WM_EV_KEY: key(e); break;
-            case usys::WM_EV_SHOWN: on_shown(u32(e.x)); break;
-            case usys::WM_EV_RESIZED: resized(e); break;
-            case usys::WM_EV_CLOSE:
-                close_all();
-                exit(0);
-            case usys::WM_EV_FOCUS: if (!e.a) release_all(); break;
-            case usys::WM_EV_LOST: release_all(); break;
-            }
-        }
+        for (i32 i = 0; i < n; ++i) game_event(ev[i]);
         if (n < 16) return;
     }
 }

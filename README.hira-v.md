@@ -149,6 +149,17 @@ when no picture has come for 50 ms (two display frames dropped), and again every
 while it lasts; the gap and what was seen are logged with the next picture
 (`openlara: stall: ...`), or at once after 1 s (a hang: `openlara: no picture for ...`).
 
+## The Picture window (F12)
+
+F12 opens a small window of sliders beside the game: gamma (the tone curve's strength),
+contrast (about mid-grey), brightness (+-64 levels), warmth (red up, blue down, +-15%) and
+saturation (by Rec. 601 luma), and Reset. They do not touch the game's drawing: they set the
+game window's **filter** (`wm_filter`, docs/GUI.md), done by the GPU as it draws the window --
+the curve, then one colour matrix (`apply_filter`: M = tint x contrast x saturation, the
+contrast's pivot and the brightness in the bias). With the window open its event loop
+(`ui::Window::pump`) takes the events and hands the game window's back (`game_event`).
+F12 again, or its close box, closes it; the settings are not saved.
+
 ## Changes to upstream
 
 Every one is marked `HIRAV:` in the source.
@@ -184,4 +195,4 @@ free buffer), and the renderer's own line: the draws by kind, the faces kept, cu
 clipped, and the time recording, preparing and drawing.
 
 The keys are the game's own (arrows, Ctrl action, Alt jump, Shift walk, Space draw weapons,
-Esc the inventory); its menus remap them.
+Esc the inventory); its menus remap them. F12 is the Picture window's.
