@@ -369,6 +369,7 @@ namespace GAPI {
     struct Rec {
         Draw          d;
         bool          colored, mayWarp, shading;
+        bool          flatW;              // w the same for every vertex: no perspective (emit())
         int           cull;
         float         alphaMat;
         mat4          m;                  // viewport x view-projection x model
@@ -542,6 +543,13 @@ namespace GAPI {
         t.th    = d.th;
         const float inv = 1.0f / det;
         plane(t.iw, sx, sy, iw[0], iw[1], iw[2], inv);
+        // the depth: 1/w (the far's precision kept: the floats' near 0), or with no
+        // perspective (the inventory's items: w the same everywhere, 1/w no depth
+        // at all) 1 - z/w, GL's
+        if (r.flatW) {
+            t.flags |= ra::F_ZDEPTH;
+            plane(t.dz, sx, sy, 1.0f - a.z * iw[0], 1.0f - b.z * iw[1], 1.0f - c.z * iw[2], inv);
+        }
         if (d.warp) {
             // the GL path's projective texture: (u * qu) / qu, each axis by its own
             // q, and perspective-correct as everything else: u = (u qu / w) / (qu / w)
@@ -607,7 +615,7 @@ namespace GAPI {
             o.a = float(v.light.w) * r.alphaMat;
         } else {
             if (r.shading)
-                shade(r.ls, v, d.mode == ra::FLAT || (v.color.x == 255 && v.color.y == 255 && v.color.z == 255), o.l, o.f);
+                shade(r.ls, v, d.mode == ra::FLAT || v.color.w == 142 || (v.color.x == 255 && v.color.y == 255 && v.color.z == 255), o.l, o.f);
             else {
                 o.l = 128.0f;                       // unshaded: the palette as it is
                 o.f = 1.0f;
@@ -717,7 +725,11 @@ namespace GAPI {
                     nx = __riscv_vfmul_vv_f32m2(nx, ni, vl);  ny = __riscv_vfmul_vv_f32m2(ny, ni, vl);  nz = __riscv_vfmul_vv_f32m2(nz, ni, vl);
                     VF dif = __riscv_vfmul_vf_f32m2(__riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(byte(col, 0), byte(col, 1), vl), byte(col, 2), vl), 1.0f / 765.0f, vl);
                     if (d.mode == ra::FLAT) dif = vsplat(1.0f, vl);
-                    else dif = __riscv_vfmerge_vfm_f32m2(dif, 1.0f, __riscv_vmseq_vx_u32m2_b16(__riscv_vand_vx_u32m2(col, 0x00FFFFFFu, vl), 0x00FFFFFFu, vl), vl);
+                    else {
+                        // white: a flat face's vertex (colour.w 142), or a colour of 255, 255, 255
+                        dif = __riscv_vfmerge_vfm_f32m2(dif, 1.0f, __riscv_vmseq_vx_u32m2_b16(__riscv_vand_vx_u32m2(col, 0x00FFFFFFu, vl), 0x00FFFFFFu, vl), vl);
+                        dif = __riscv_vfmerge_vfm_f32m2(dif, 1.0f, __riscv_vmseq_vx_u32m2_b16(__riscv_vsrl_vx_u32m2(col, 24, vl), 142, vl), vl);
+                    }
                     dif = __riscv_vfmul_vf_f32m2(dif, ls.matX * 2.0f, vl);
                     const VF vlight = __riscv_vfmul_vf_f32m2(__riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(byte(lit, 0), byte(lit, 1), vl), byte(lit, 2), vl), 1.0f / 765.0f, vl);
                     // a light: its intensity x max(0, n.l) x max(0, 1 - |l|^2), l = (pos - p) x radius
@@ -915,10 +927,12 @@ namespace GAPI {
 
             // a warped face: its q differ (a trapezoid's); else the plain perspective path
             Draw dd = d;
-            dd.warp = r.mayWarp && (fabsf(p[0].qu - 1.0f) > 1e-3f || fabsf(p[0].qv - 1.0f) > 1e-3f ||
+            const bool flatFace = d.mode == ra::FLAT || (r.colored && vb[ib[i]].color.w == 142);
+            if (flatFace) dd.mode = ra::FLAT;
+            dd.warp = !flatFace && r.mayWarp && (fabsf(p[0].qu - 1.0f) > 1e-3f || fabsf(p[0].qv - 1.0f) > 1e-3f ||
                                     fabsf(p[1].qu - p[0].qu) > 1e-3f || fabsf(p[1].qv - p[0].qv) > 1e-3f ||
                                     fabsf(p[2].qu - p[0].qu) > 1e-3f || fabsf(p[2].qv - p[0].qv) > 1e-3f);
-            const uint8 flat = r.colored ? vb[ib[i]].color.x : 0;
+            const uint8 flat = flatFace ? vb[ib[i]].color.x : 0;
             if (prepStop == 3) continue;
             for (int q = 1; q + 1 < n; q++)
                 emit(wk, r, dd, p[0], p[q], p[q + 1], flat);
@@ -1215,53 +1229,163 @@ namespace GAPI {
     // THE INVENTORY'S BACKGROUND (inventory.h prepareBackground, HIRAV): the last
     // frame, as the GL path makes it -- the game's picture in a square texture,
     // blurred twice (filter.glsl's 5 taps, each way) and grayed (luminance times
-    // 0.75, 0.75, 1.0) -- so the ring floats over the game, not over black.
+    // 0.75, 0.75, 1.0) -- so the ring floats over the game, not over black. Each
+    // step a row at a time on every drawing thread, the vector unit's (the inventory
+    // opened at once: ~10 ms on one thread, scalar).
+    struct Background {
+        const ColorSW *src;  int pitch, sw, sh;
+        float *lum, *tmp;  uint32 *out;  int W, H;
+        int step;
+    };
+    static const float kBlurW0 = 0.2270270270f, kBlurW1 = 0.3162162162f, kBlurW3 = 0.0702702703f;
+
+    void backgroundRows(void *ctx, int part, int worker) {
+        (void)worker;
+        Background &g = *static_cast<Background*>(ctx);
+        const int W = g.W, H = g.H;
+        const int y0 = part * 16, y1 = min(H, y0 + 16);
+        for (int y = y0; y < y1; y++) {
+            switch (g.step) {
+                case 0 : {
+                    // the picture scaled to the square (a box over each texel's share of
+                    // it), as luminance
+                    const int sy0 = y * g.sh / H, sy1 = max(sy0 + 1, (y + 1) * g.sh / H);
+                #if defined(__riscv_vector)
+                    // the rows' luminance, summed a pixel at a time across (loads in a
+                    // row); then each texel's box of it, gathered
+                    float acc[1280];
+                    const int sw = min(g.sw, 1280);
+                    for (int x = 0; x < sw;) {
+                        const size_t vl = __riscv_vsetvl_e32m4(size_t(sw - x));
+                        vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                        for (int yy = sy0; yy < sy1; yy++) {
+                            const vuint32m4_t c = __riscv_vle32_v_u32m4(g.src + yy * g.pitch + x, vl);
+                            auto ch = [&](int sh) { return __riscv_vfcvt_f_xu_v_f32m4(__riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(c, size_t(sh), vl), 0xFF, vl), vl); };
+                            sum = __riscv_vfmacc_vf_f32m4(sum, 0.299f, ch(0), vl);
+                            sum = __riscv_vfmacc_vf_f32m4(sum, 0.587f, ch(8), vl);
+                            sum = __riscv_vfmacc_vf_f32m4(sum, 0.114f, ch(16), vl);
+                        }
+                        __riscv_vse32_v_f32m4(acc + x, sum, vl);
+                        x += int(vl);
+                    }
+                    const int most = (sw + W - 1) / W + 1;
+                    for (int x = 0; x < W;) {
+                        const size_t vl = __riscv_vsetvl_e32m4(size_t(W - x));
+                        const vuint32m4_t xi = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(vl), uint32(x), vl);
+                        const vuint32m4_t s0 = __riscv_vdivu_vx_u32m4(__riscv_vmul_vx_u32m4(xi, uint32(sw), vl), uint32(W), vl);
+                        const vuint32m4_t s1 = __riscv_vmaxu_vv_u32m4(__riscv_vadd_vx_u32m4(s0, 1, vl),
+                            __riscv_vdivu_vx_u32m4(__riscv_vmul_vx_u32m4(__riscv_vadd_vx_u32m4(xi, 1, vl), uint32(sw), vl), uint32(W), vl), vl);
+                        const vuint32m4_t n = __riscv_vsub_vv_u32m4(s1, s0, vl);
+                        vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                        for (int j = 0; j < most; j++) {
+                            const vbool8_t past = __riscv_vmsltu_vx_u32m4_b8(n, uint32(j + 1), vl);     // j >= n
+                            const vuint32m4_t at = __riscv_vsll_vx_u32m4(__riscv_vadd_vx_u32m4(s0, uint32(j), vl), 2, vl);
+                            sum = __riscv_vfadd_vv_f32m4_mu(__riscv_vmnot_m_b8(past, vl), sum, sum, __riscv_vluxei32_v_f32m4_m(__riscv_vmnot_m_b8(past, vl), acc, at, vl), vl);
+                        }
+                        const vfloat32m4_t cnt = __riscv_vfmul_vf_f32m4(__riscv_vfcvt_f_xu_v_f32m4(n, vl), float(sy1 - sy0), vl);
+                        __riscv_vse32_v_f32m4(g.lum + y * W + x, __riscv_vfdiv_vv_f32m4(sum, cnt, vl), vl);
+                        x += int(vl);
+                    }
+                    break;
+                #endif
+                    for (int x = 0; x < W; x++) {
+                        const int sx0 = x * g.sw / W, sx1 = max(sx0 + 1, (x + 1) * g.sw / W);
+                        float sum = 0.0f;
+                        for (int yy = sy0; yy < sy1; yy++)
+                            for (int xx = sx0; xx < sx1; xx++) {
+                                const uint32 c = g.src[yy * g.pitch + xx];
+                                sum += 0.299f * float(c & 0xFF) + 0.587f * float((c >> 8) & 0xFF) + 0.114f * float((c >> 16) & 0xFF);
+                            }
+                        g.lum[y * W + x] = sum / float((sx1 - sx0) * (sy1 - sy0));
+                    }
+                    break;
+                }
+                case 1 : case 3 : {
+                    // across: 5 taps (0, +-1, +-3); the ends clamped, the rest in lanes
+                    const float *l = g.lum + y * W;
+                    float *t = g.tmp + y * W;
+                    auto at = [&](int x) { return l[clamp(x, 0, W - 1)]; };
+                    for (int x = 0; x < 3; x++) t[x] = at(x) * kBlurW0 + (at(x - 1) + at(x + 1)) * kBlurW1 + (at(x - 3) + at(x + 3)) * kBlurW3;
+                    for (int x = W - 3; x < W; x++) t[x] = at(x) * kBlurW0 + (at(x - 1) + at(x + 1)) * kBlurW1 + (at(x - 3) + at(x + 3)) * kBlurW3;
+                #if defined(__riscv_vector)
+                    for (int x = 3; x < W - 3;) {
+                        const size_t vl = __riscv_vsetvl_e32m4(size_t(W - 3 - x));
+                        auto ld = [&](int o) { return __riscv_vle32_v_f32m4(l + x + o, vl); };
+                        vfloat32m4_t v = __riscv_vfmul_vf_f32m4(ld(0), kBlurW0, vl);
+                        v = __riscv_vfmacc_vf_f32m4(v, kBlurW1, __riscv_vfadd_vv_f32m4(ld(-1), ld(1), vl), vl);
+                        v = __riscv_vfmacc_vf_f32m4(v, kBlurW3, __riscv_vfadd_vv_f32m4(ld(-3), ld(3), vl), vl);
+                        __riscv_vse32_v_f32m4(t + x, v, vl);
+                        x += int(vl);
+                    }
+                #else
+                    for (int x = 3; x < W - 3; x++) t[x] = l[x] * kBlurW0 + (l[x - 1] + l[x + 1]) * kBlurW1 + (l[x - 3] + l[x + 3]) * kBlurW3;
+                #endif
+                    break;
+                }
+                case 2 : case 4 : {
+                    // down: the rows 0, +-1, +-3 (clamped), in lanes along them
+                    const float *r0 = g.tmp + y * W;
+                    const float *m1 = g.tmp + clamp(y - 1, 0, H - 1) * W, *p1 = g.tmp + clamp(y + 1, 0, H - 1) * W;
+                    const float *m3 = g.tmp + clamp(y - 3, 0, H - 1) * W, *p3 = g.tmp + clamp(y + 3, 0, H - 1) * W;
+                    float *d = g.lum + y * W;
+                #if defined(__riscv_vector)
+                    for (int x = 0; x < W;) {
+                        const size_t vl = __riscv_vsetvl_e32m4(size_t(W - x));
+                        vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(r0 + x, vl), kBlurW0, vl);
+                        v = __riscv_vfmacc_vf_f32m4(v, kBlurW1, __riscv_vfadd_vv_f32m4(__riscv_vle32_v_f32m4(m1 + x, vl), __riscv_vle32_v_f32m4(p1 + x, vl), vl), vl);
+                        v = __riscv_vfmacc_vf_f32m4(v, kBlurW3, __riscv_vfadd_vv_f32m4(__riscv_vle32_v_f32m4(m3 + x, vl), __riscv_vle32_v_f32m4(p3 + x, vl), vl), vl);
+                        __riscv_vse32_v_f32m4(d + x, v, vl);
+                        x += int(vl);
+                    }
+                #else
+                    for (int x = 0; x < W; x++) d[x] = r0[x] * kBlurW0 + (m1[x] + p1[x]) * kBlurW1 + (m3[x] + p3[x]) * kBlurW3;
+                #endif
+                    break;
+                }
+                case 5 : {
+                    // grayed: luminance x 0.75, 0.75, 1.0
+                    // (a render target's rows, as GL's: the bottom one first)
+                    const float *l = g.lum + y * W;
+                    uint32 *o = g.out + (H - 1 - y) * W;
+                #if defined(__riscv_vector)
+                    for (int x = 0; x < W;) {
+                        const size_t vl = __riscv_vsetvl_e32m4(size_t(W - x));
+                        const vfloat32m4_t v = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(__riscv_vle32_v_f32m4(l + x, vl), 0.0f, vl), 255.0f, vl);
+                        const vuint32m4_t b = __riscv_vfcvt_rtz_xu_f_v_u32m4(v, vl);
+                        const vuint32m4_t gg = __riscv_vfcvt_rtz_xu_f_v_u32m4(__riscv_vfmul_vf_f32m4(v, 0.75f, vl), vl);
+                        __riscv_vse32_v_u32m4(o + x, __riscv_vor_vx_u32m4(__riscv_vor_vv_u32m4(__riscv_vmul_vx_u32m4(gg, 0x0101u, vl),
+                                              __riscv_vsll_vx_u32m4(b, 16, vl), vl), 0xFF000000u, vl), vl);
+                        x += int(vl);
+                    }
+                #else
+                    for (int x = 0; x < W; x++) {
+                        const uint32 gg = uint32(clamp(l[x] * 0.75f, 0.0f, 255.0f)), b = uint32(clamp(l[x], 0.0f, 255.0f));
+                        o[x] = CONV_COLOR(gg, gg, b);
+                    }
+                #endif
+                    break;
+                }
+            }
+        }
+    }
+
     void captureBackground(Texture *dst) {
         if (!dst || !dst->memory) return;
         const int W = dst->width, H = dst->height;
         uint32 *out = (uint32*)dst->memory;
         if (!swLastColor) { memset(out, 0, size_t(W) * H * 4); return; }
-        // the picture, scaled to the square (a box over each texel's share of it)
-        float *lum = new float[W * H], *tmp = new float[W * H];
-        for (int y = 0; y < H; y++) {
-            const int sy0 = y * Core::height / H, sy1 = max(sy0 + 1, (y + 1) * Core::height / H);
-            for (int x = 0; x < W; x++) {
-                const int sx0 = x * Core::width / W, sx1 = max(sx0 + 1, (x + 1) * Core::width / W);
-                float sum = 0.0f;
-                for (int yy = sy0; yy < sy1; yy++)
-                    for (int xx = sx0; xx < sx1; xx++) {
-                        const uint32 c = swLastColor[yy * swLastPitch + xx];
-                        sum += 0.299f * float(c & 0xFF) + 0.587f * float((c >> 8) & 0xFF) + 0.114f * float((c >> 16) & 0xFF);
-                    }
-                lum[y * W + x] = sum / float((sx1 - sx0) * (sy1 - sy0));
-            }
-        }
-        // the blur: 5 taps, two passes each way (the GL path blurs once at half this
-        // size; twice here at the full one is the same spread)
-        static const float wgt[3] = { 0.2270270270f, 0.3162162162f, 0.0702702703f };
-        static const int   off[3] = { 0, 1, 3 };
-        for (int pass = 0; pass < 2; pass++) {
-            for (int y = 0; y < H; y++)
-                for (int x = 0; x < W; x++) {
-                    float v = lum[y * W + x] * wgt[0];
-                    for (int k = 1; k < 3; k++)
-                        v += (lum[y * W + clamp(x - off[k], 0, W - 1)] + lum[y * W + clamp(x + off[k], 0, W - 1)]) * wgt[k];
-                    tmp[y * W + x] = v;
-                }
-            for (int y = 0; y < H; y++)
-                for (int x = 0; x < W; x++) {
-                    float v = tmp[y * W + x] * wgt[0];
-                    for (int k = 1; k < 3; k++)
-                        v += (tmp[clamp(y - off[k], 0, H - 1) * W + x] + tmp[clamp(y + off[k], 0, H - 1) * W + x]) * wgt[k];
-                    lum[y * W + x] = v;
-                }
-        }
-        for (int i = 0; i < W * H; i++) {
-            const uint32 g = uint32(clamp(lum[i] * 0.75f, 0.0f, 255.0f)), b = uint32(clamp(lum[i], 0.0f, 255.0f));
-            out[i] = CONV_COLOR(g, g, b);
-        }
-        delete[] lum;
-        delete[] tmp;
+        const uint64 t0 = plat_time_us();
+        Background g;
+        g.src = swLastColor;  g.pitch = swLastPitch;  g.sw = Core::width;  g.sh = Core::height;
+        g.lum = new float[W * H];  g.tmp = new float[W * H];  g.out = out;  g.W = W;  g.H = H;
+        // the picture; the blur, twice (the GL path blurs once at half this size:
+        // twice here at the full one is the same spread); grayed
+        for (g.step = 0; g.step < 6; g.step++) plat_parallel(backgroundRows, &g, (H + 15) / 16);
+        delete[] g.lum;
+        delete[] g.tmp;
+        char line[80];
+        snprintf(line, sizeof(line), "gapi: the inventory's background in %d us", int(plat_time_us() - t0));
+        plat_log(line);
     }
 
 // ---- the device -------------------------------------------------------------------
@@ -1380,15 +1504,19 @@ namespace GAPI {
         const Vertex *vb = mesh->vBuffer + range.vStart;
         const Index  *ib = mesh->iBuffer + range.iStart;
 
+        // a face is FLAT (one palette colour, the game's untextured faces) where its
+        // first vertex's colour.w is 142, face by face (a mesh may have both: the
+        // compass's dial is a texture, its case flat); a draw with a tile bound is
+        // TILE but for those
         Draw d;
         const bool colored = vb[ib[0]].color.w == 142;
         Texture *tex = (Texture*)Core::active.textures[0];
-        if (colored) {
-            d.mode = ra::FLAT;
-            d.tex  = NULL;
-        } else if (curTile) {
+        if (curTile) {
             d.mode = ra::TILE;
             d.tex  = mipOf(curTile);
+        } else if (colored) {
+            d.mode = ra::FLAT;
+            d.tex  = NULL;
         } else if (tex && tex->memory && !(tex->opt & OPT_PROXY)) {
             d.mode = ra::RGBA;
             d.tex  = tex->memory;
@@ -1397,6 +1525,21 @@ namespace GAPI {
             return;
         }
         stats.dips[d.mode]++;
+        {
+            // (measuring: the `dump` setting, N: frame N's draws, each a line)
+            static int dumpAt = -1;
+            if (dumpAt < 0) dumpAt = plat_setting("dump", 0);
+            if (dumpAt && stats.frames + 1 == dumpAt) {
+                char line[200];
+                const Vertex &v0 = vb[ib[0]];
+                const mat4 pm = mViewProj * mModel;
+                snprintf(line, sizeof(line), "dip: mode %d tile %d blend %d shader %d pass %d tris %d colour %d,%d,%d,%d tc %d,%d depth %d%d cull %d w-row %.3g,%.3g,%.3g,%.3g",
+                         d.mode, curTile ? 1 : 0, blendMode, shaderType, int(Core::pass), range.iCount / 3,
+                         v0.color.x, v0.color.y, v0.color.z, v0.color.w, v0.texCoord.x, v0.texCoord.y,
+                         depthTest ? 1 : 0, depthWrite ? 1 : 0, cullMode, pm.e30, pm.e31, pm.e32, pm.e33);
+                plat_log(line);
+            }
+        }
         // the room's palette (setPalette): a water room's, the colours tinted as the
         // GL path's (150, 230, 230 of 256)
         const bool water = swPalette == swPaletteWater && d.mode != ra::RGBA;
@@ -1420,7 +1563,7 @@ namespace GAPI {
         const int k = frameRecCount++;
         Rec &r = frameRecs[k];
         r.d        = d;
-        r.colored  = colored;
+        r.colored  = colored || d.mode == ra::TILE;     // its faces' colour.w to be looked at
         r.mayWarp  = d.mode != ra::RGBA && shaderType != 0 /* Shader::SPRITE: shader.h comes after this file */ &&
                      (Core::pass == Core::passCompose || Core::pass == Core::passAmbient);
         r.shading  = swShading;
@@ -1430,6 +1573,7 @@ namespace GAPI {
         const short4 &vp = swViewport;
         r.m.viewport(float(vp.x), float(Core::height - vp.y), float(vp.z), -float(vp.w), 0.0f, 1.0f);
         r.m = r.m * mViewProj * mModel;
+        r.flatW = fabsf(r.m.e30) + fabsf(r.m.e31) + fabsf(r.m.e32) < 1e-6f * fabsf(r.m.e33);
         setupLighting(r.ls);
 
         // the vertices it names (a room's are a run of the level's one mesh)

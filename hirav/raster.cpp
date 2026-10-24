@@ -166,8 +166,8 @@ inline uint32_t blend(Blend mode, uint32_t src, uint32_t dst, uint32_t a)
 void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 {
 	const float fx = float(x), fy = float(y);
-	const float iw = at(t.iw, fx, fy);
-	if ((t.flags & F_DEPTH_TEST) && iw < *dep) return;
+	const float iw = at(t.iw, fx, fy), dz = (t.flags & F_ZDEPTH) ? at(t.dz, fx, fy) : iw;
+	if ((t.flags & F_DEPTH_TEST) && dz < *dep) return;
 	uint32_t c, alpha = to_u8(at(t.a, fx, fy));
 	if (t.mode != FLAT)
 	{
@@ -231,7 +231,7 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		for (int s = 0; s < 24; s += 8)
 			c = (c & ~(0xFFu << s)) | (((((c >> s) & 0xFF) * (alpha + 1)) >> 8) << s);
 	if (t.flags & F_COLOR_WRITE) *col = blend(t.blend, c, *col, alpha);
-	if ((t.flags & F_DEPTH_WRITE) && (!soft || alpha >= 128)) *dep = iw;
+	if ((t.flags & F_DEPTH_WRITE) && (!soft || alpha >= 128)) *dep = dz;
 }
 
 #if defined(__riscv_vector)
@@ -371,6 +371,8 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	// Drawn opaque (walls, leaves) the alpha is tested: half and more is drawn.
 	const bool soft = tile && (bl == B_PREMULT || bl == B_ALPHA);
 	const float fband = float(band0);
+	const Plane pdz = t.dz;
+	const bool zdepth = t.flags & F_ZDEPTH;
 	const Plane piw = t.iw, puw = t.uw, pvw = t.vw, pqu = t.qu, pqv = t.qv, pl = t.l, pf = t.f;
 	const Plane pr = t.r, pg = t.g, pb = t.b, pa = t.a;
 	const uint32_t fogc = t.fog, flatc = t.flat, tr = t.tint[0], tg = t.tint[1], tb = t.tint[2];
@@ -404,8 +406,9 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			return __riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(q.a, vl), q.bx, fx, vl), q.by, fy, vl);
 		};
 		const vf iw = plane(piw);
+		const vf dz = zdepth ? plane(pdz) : iw;
 		const vf d0 = __riscv_vle32_v_f32m2(depp + k, vl);
-		if (dtest) m = __riscv_vmand_mm_b16(m, __riscv_vmfge_vv_f32m2_b16(iw, d0, vl), vl);
+		if (dtest) m = __riscv_vmand_mm_b16(m, __riscv_vmfge_vv_f32m2_b16(dz, d0, vl), vl);
 		vu c, alpha, ta = lane;               // ta: a tile's texel's alpha
 		if (!flat)
 		{
@@ -522,7 +525,7 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			__riscv_vse32_v_u32m2(colp + k, __riscv_vmerge_vvm_u32m2(c0, c, m, vl), vl);
 		}
 		// the depth: blended, only where half or more is the face's
-		if (dwrite) __riscv_vse32_v_f32m2(depp + k, __riscv_vmerge_vvm_f32m2(d0, iw,
+		if (dwrite) __riscv_vse32_v_f32m2(depp + k, __riscv_vmerge_vvm_f32m2(d0, dz,
 			soft ? __riscv_vmand_mm_b16(m, __riscv_vmsgeu_vx_u32m2_b16(alpha, 128, vl), vl) : m, vl), vl);
 	}
 }

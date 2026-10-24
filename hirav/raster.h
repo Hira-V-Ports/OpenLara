@@ -21,8 +21,8 @@
 //            likewise times the light
 //   RGBA     a texel of an RGBA8888 texture (the title's picture, the video's
 //            frames), times the vertex colour; alpha tested when asked
-// then the fog, the depth test (1/w: nearer is larger, 0 is nothing drawn), the
-// blend, and the writes.
+// then the fog, the depth test (Tri::dz: nearer is larger, 0 is nothing drawn),
+// the blend, and the writes.
 //
 // A BAND IS DRAWN IN CACHE: into its thread's scratch -- the band's rows of colour
 // and depth, cleared there -- and only its finished colour is written out, once,
@@ -59,6 +59,7 @@ enum Flags : uint8_t {
 	F_WARP        = 16,       // the texture is warped (qu, qv): u = (u qu/w) / (qu/w)
 	F_FOG         = 32,       // mixed toward `fog` by the plane f (256: none of it)
 	F_TINT        = 64,       // TILE, FLAT: the light tinted per channel by `tint`
+	F_ZDEPTH      = 128,      // the depth is `dz` (no perspective); else 1/w, `iw`
 };
 
 // A plane over the screen: value(x, y) = a + bx * x + by * y at pixel (x, y), its
@@ -77,6 +78,8 @@ struct Tri {
 	Blend blend;
 	uint8_t flags;
 	Plane iw;                    // 1/w
+	Plane dz;                    // F_ZDEPTH: the depth, nearer larger (0: nothing drawn), for a
+	                             // projection without perspective (w the same everywhere): 1 - z/w
 	Plane uw, vw;                // u/w, v/w (texels: TILE in 0..256, RGBA in 0..tw/th); warped: u qu/w, v qv/w
 	Plane qu, qv;                // F_WARP: qu/w, qv/w, the texture's own divisors
 	float u0, u1, v0, v1;        // TILE: the face's texture, its first and last texels' centres: a

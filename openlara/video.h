@@ -524,7 +524,11 @@ struct Video {
                 skip--;
             }
 
+        #ifdef _OS_HIRAV
+            ra::copy(pixels, nextFrame, width * height * 4);     // HIRAV: the vector unit's
+        #else
             memcpy(pixels, nextFrame, width * height * 4);
+        #endif
             swap(prevFrame, nextFrame);
 
             return true;

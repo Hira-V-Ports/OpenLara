@@ -52,6 +52,7 @@
 #include "umutex.hpp"
 #include "ui/fit.hpp"
 #include "plat.h"
+#include <riscv_vector.h>
 
 using namespace u;
 
@@ -501,12 +502,38 @@ volatile bool g_audio_quit = false, g_audio_done = false;
 bool g_audio_thread = false;
 // The resampler: the game's frames still to be used (the last one held, the
 // next beyond it), and where between them the next output falls (16.16).
-i16 g_src[2 * (kChunk + 2)];
+alignas(4) i16 g_src[2 * (kChunk + 2)];   // (a frame, left and right, read as one word)
 u32 g_src_n = 0;                          // frames in g_src
 u32 g_phase = 0;                          // 16.16 position in g_src
 constexpr u32 kStep = u32((u64(kGameRate) << 16) / kRate);   // 44100/48000 in 16.16
 
 u64 g_mix_us = 0, g_fill_us = 0;          // the game's mixer's time, and the whole fill's (the 5 s report)
+
+// m frames out at g_phase on: each between the game's two frames around it,
+// a + (b - a) x f a channel (f to 15 bits: the product fits 32), 32 at a time --
+// the two frames gathered as words, the channels their halves
+void stretch(i16 *out, u32 m)
+{
+    const u32 *src = reinterpret_cast<const u32 *>(g_src);
+    u32 *dst = reinterpret_cast<u32 *>(out);
+    for (u32 i = 0; i < m;)
+    {
+        const size_t vl = __riscv_vsetvl_e32m2(m - i);
+        const vuint32m2_t ph = __riscv_vmacc_vx_u32m2(__riscv_vmv_v_x_u32m2(g_phase + i * kStep, vl), kStep, __riscv_vid_v_u32m2(vl), vl);
+        const vuint32m2_t at = __riscv_vsll_vx_u32m2(__riscv_vsrl_vx_u32m2(ph, 16, vl), 2, vl);
+        const vint32m2_t f = __riscv_vreinterpret_v_u32m2_i32m2(__riscv_vsrl_vx_u32m2(__riscv_vand_vx_u32m2(ph, 0xFFFF, vl), 1, vl));
+        const vint32m2_t a = __riscv_vreinterpret_v_u32m2_i32m2(__riscv_vluxei32_v_u32m2(src, at, vl));
+        const vint32m2_t b = __riscv_vreinterpret_v_u32m2_i32m2(__riscv_vluxei32_v_u32m2(src, __riscv_vadd_vx_u32m2(at, 4, vl), vl));
+        auto mix = [&](vint32m2_t x, vint32m2_t y) {
+            return __riscv_vadd_vv_i32m2(x, __riscv_vsra_vx_i32m2(__riscv_vmul_vv_i32m2(__riscv_vsub_vv_i32m2(y, x, vl), f, vl), 15, vl), vl);
+        };
+        const vint32m2_t l = mix(__riscv_vsra_vx_i32m2(__riscv_vsll_vx_i32m2(a, 16, vl), 16, vl), __riscv_vsra_vx_i32m2(__riscv_vsll_vx_i32m2(b, 16, vl), 16, vl));
+        const vint32m2_t r = mix(__riscv_vsra_vx_i32m2(a, 16, vl), __riscv_vsra_vx_i32m2(b, 16, vl));
+        __riscv_vse32_v_u32m2(dst + i, __riscv_vor_vv_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(l), 0xFFFF, vl),
+                                                             __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(r), 16, vl), vl), vl);
+        i += u32(vl);
+    }
+}
 
 void audio_fill()
 {
@@ -535,14 +562,15 @@ void audio_fill()
             g_mix_us += us_between(m0, clock());
             g_src_n = kept + kChunk;
         }
-        const u32 i = g_phase >> 16, f = g_phase & 0xFFFF;
-        const i16 *a = g_src + 2 * i, *b = a + 2;
-        const u32 at = 2 * (w % kRing);
-        g_abuf->s[at]     = i16(a[0] + ((i32(b[0]) - a[0]) * i32(f) >> 16));
-        g_abuf->s[at + 1] = i16(a[1] + ((i32(b[1]) - a[1]) * i32(f) >> 16));
-        g_phase += kStep;
-        ++w;
-        --n;
+        // as many as need no more of the game's frames (each one's next is held),
+        // and no further than the ring's end
+        const u32 ahead = u32((((u64(g_src_n - 1)) << 16) - 1 - g_phase) / kStep) + 1;
+        u32 m = n < ahead ? n : ahead;
+        if (m > kRing - w % kRing) m = kRing - w % kRing;
+        stretch(g_abuf->s + 2 * (w % kRing), m);
+        g_phase += m * kStep;
+        w += m;
+        n -= m;
     }
     __atomic_store_n(&h.write, w, __ATOMIC_RELEASE);
     g_fill_us += us_between(f0, clock());
