@@ -1233,9 +1233,27 @@ namespace Sound {
         {
             renderChannels(result, count, false);
 
-        #ifdef _OS_HIRAV
-            // HIRAV: under water the sound is muffled (the low-pass), with the reverberation on
-            // or off -- it is the water, not the room
+            if (Core::settings.audio.reverb)
+            {
+            #ifndef _OS_HIRAV   // HIRAV: the whole mix is muffled under water, below
+                if (listener[0].underwater)
+                {
+                    lowPass.process(result, count, SND_LOWPASS_FREQ);
+                }
+            #endif
+                reverb.process(result, count);
+            }
+        }
+
+        if (Core::settings.audio.music != 0)
+        {
+            renderChannels(result, count, true);
+        }
+
+    #ifdef _OS_HIRAV
+        // HIRAV: under water the WHOLE mix is muffled -- the effects, the underwater ambience and
+        // the music alike (the low-pass, reverberation on or off), started from the sound as it is
+        {
             static bool wasUnder = false;
             if (listener[0].underwater)
             {
@@ -1243,24 +1261,8 @@ namespace Sound {
                 lowPass.process(result, count, SND_LOWPASS_FREQ);
             }
             wasUnder = listener[0].underwater;
-            if (Core::settings.audio.reverb)
-                reverb.process(result, count);
-        #else
-            if (Core::settings.audio.reverb)
-            {
-                if (listener[0].underwater)
-                {
-                    lowPass.process(result, count, SND_LOWPASS_FREQ);
-                }
-                reverb.process(result, count);
-            }
-        #endif
         }
-
-        if (Core::settings.audio.music != 0)
-        {
-            renderChannels(result, count, true);
-        }
+    #endif
 
         convFrames(result, frames, count);
 

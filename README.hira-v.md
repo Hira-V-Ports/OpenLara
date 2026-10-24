@@ -162,10 +162,10 @@ Every one is marked `HIRAV:` in the source.
   captured from the last frame, and drawn.
 - `level.h`: the blob shadows drawn; every tile's mip chain made as the level loads; whether
   the camera is under water, and how far to an animated texture's next frame, for the back end.
-- `sound.h`: a music track decoded from its file as it plays; under water the sound effects
-  muffled (the low-pass) whether the reverberation is on or off, started without a click.
-- `level.h` also: Lara under water counts as the listener under water (the camera may be above);
-  the underwater ambience loop plays as an effect, so the low-pass muffles it too.
+- `sound.h`: a music track decoded from its file as it plays; under water the whole final mix
+  muffled (the low-pass: effects, ambience and music alike), reverberation on or off, started
+  without a click.
+- `level.h` also: Lara under water counts as the listener under water (the camera may be above).
 - `video.h`: the frame copied by the vector unit.
 
 ## Running it
