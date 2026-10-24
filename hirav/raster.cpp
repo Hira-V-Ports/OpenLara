@@ -240,7 +240,7 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		float l = at(t.l, fx, fy);
 		if ((t.fx & FX_CAUSTICS) && t.caustic)
 		{
-			const float w = 1.0f / iw, k = float(kCausticSize) / 1024.0f;
+			const float w = 1.0f / iw, k = float(kCausticSize) / 2048.0f;
 			const int cx = floor_i(at(t.cx, fx, fy) * w * k) & (kCausticSize - 1), cz = floor_i(at(t.cz, fx, fy) * w * k) & (kCausticSize - 1);
 			l += float(t.caustic[cz * kCausticSize + cx]) * at(t.cw, fx, fy);
 		}
@@ -533,7 +533,7 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 				// correct), its texel of them (8 world units each), times the weight
 				const vf w = __riscv_vfmul_vv_f32m2(__riscv_vfrec7_v_f32m2(iw, vl), __riscv_vfnmsac_vv_f32m2(
 					__riscv_vfmv_v_f_f32m2(2.0f, vl), iw, __riscv_vfrec7_v_f32m2(iw, vl), vl), vl);
-				const float k = float(kCausticSize) / 1024.0f;
+				const float k = float(kCausticSize) / 2048.0f;
 				const vu cxi = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(__riscv_vfcvt_x_f_v_i32m2_rm(
 					__riscv_vfmul_vf_f32m2(__riscv_vfmul_vv_f32m2(plane(pcx), w, vl), k, vl), __RISCV_FRM_RDN, vl)), kCausticSize - 1, vl);
 				const vu czi = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(__riscv_vfcvt_x_f_v_i32m2_rm(

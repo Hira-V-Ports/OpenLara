@@ -108,7 +108,7 @@ enum Fx : uint8_t {
 	FX_RIPPLE   = 2,          // TILE: the texture's coordinates rippled (the water's surface)
 };
 
-// THE CAUSTICS: 128 x 128 bytes of light, tiling a square of the world 1024 units a side,
+// THE CAUSTICS: 128 x 128 bytes of light, tiling a square of the world 2048 units a side,
 // made for time t (seconds); a web of bright lines drifting (sums of waves whose zeros
 // are the lines), as the GL path's water simulation's look
 constexpr int kCausticSize = 128;

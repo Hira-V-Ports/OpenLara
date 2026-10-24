@@ -103,7 +103,7 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
   vertex at a time (the GL path's `VERT_CAUSTICS`: a room's own light, a model's ambient,
   x 0.5 + 0.75 |sin|), and **caustics** play over the floors and up-facing surfaces a pixel at
   a time (its `OPT_CAUSTICS`, the pattern made rather than simulated: 128 x 128 bytes a frame,
-  six waves through a bent space, tiling the world every 1024 units; the pixel's place in the
+  six waves through a bent space, tiling the world every 2048 units; the pixel's place in the
   world perspective-correct; ~1-2 cycles a pixel under water); the view **sways** while the
   camera is under water, and from above what is under water does, the more the deeper (none
   at the surface, so no crack where a pool's walls meet the room's above; all of it 256 units
@@ -158,7 +158,8 @@ Every one is marked `HIRAV:` in the source.
 From the Launcher, or `hirav-remote launch /sd/apps/OpenLara.app [LEVEL]` (LEVEL: a path
 under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--seconds N` (a
 report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
-(640x480; 928x696 the largest a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`,
+(640x480; any shape: 960x540 holds 60 frames a second with room to spare, 928x696 is the
+largest 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`,
 `caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, and for measuring `threads`,
 `vector`, `bench`, `water_test` (every room and the view as if under water),
 `replay = N` (frame N redrawn on one thread, whole and in parts: the game stops for it) and
