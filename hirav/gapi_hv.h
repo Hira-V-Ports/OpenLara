@@ -545,7 +545,18 @@ namespace GAPI {
             }
             o.qu = (v.texCoord.z > 0) ? float(v.texCoord.z) * (1.0f / 32767.0f) : 1.0f;
             o.qv = (v.texCoord.w > 0) ? float(v.texCoord.w) * (1.0f / 32767.0f) : 1.0f;
-            if (d.mode == ra::RGBA) {
+            if (d.mode == ra::RGBA && r.ls.type == 1) {
+                // a FLASH's colour, as the GL path's: the vertex colour x material.x x 2
+                // + material.w (the blob shadow under a model: a multiply, darkest in
+                // the middle)
+                o.l = 128.0f;
+                o.f = 1.0f;
+                const float k = r.ls.matX * 2.0f * (1.0f / 255.0f), add = r.ls.matW;
+                o.r = clamp(float(v.color.x) * k + add, 0.0f, 1.0f) * 255.0f;
+                o.g = clamp(float(v.color.y) * k + add, 0.0f, 1.0f) * 255.0f;
+                o.b = clamp(float(v.color.z) * k + add, 0.0f, 1.0f) * 255.0f;
+                o.a = 255.0f;
+            } else if (d.mode == ra::RGBA) {
                 o.l = 128.0f;
                 o.f = 1.0f;
                 o.r = float(v.light.x);  o.g = float(v.light.y);  o.b = float(v.light.z);

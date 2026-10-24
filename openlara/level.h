@@ -2456,7 +2456,7 @@ struct Level : IGame {
             Core::setBlendMode(bmPremult);
             renderEntitiesTransp(transp);
 
-        #ifndef FFP
+        #if !defined(FFP) || defined(_OS_HIRAV) // HIRAV: our FFP draws the blob shadows (a multiply over white)
             Core::setFog(FOG_NONE);
             Core::whiteTex->bind(sDiffuse);
             Core::setBlendMode(bmMult);
