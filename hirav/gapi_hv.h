@@ -394,7 +394,8 @@ namespace GAPI {
         Draw          d;
         bool          colored, mayWarp, shading;
         bool          flatW;              // w the same for every vertex: no perspective (emit())
-        bool          wobble;             // the view under water: its vertices sway (`wobble`)
+        bool          wobble;             // its vertices sway (`wobble`): the view is under water, or
+        bool          wobbleDeep;         // it is, seen from above: as deep as they are below the surface
         int           cull;
         float         alphaMat;
         mat4          m;                  // viewport x view-projection x model
@@ -737,21 +738,6 @@ namespace GAPI {
             const VF cx = row(m.e00, m.e01, m.e02, m.e03), cy = row(m.e10, m.e11, m.e12, m.e13);
             const VF cz = row(m.e20, m.e21, m.e22, m.e23), cw = row(m.e30, m.e31, m.e32, m.e33);
             const VF iw = __riscv_vfmerge_vfm_f32m2(vrcp(cw, vl), 0.0f, __riscv_vmfle_vf_f32m2_b16(cw, 0.0f, vl), vl);
-            VF vx = cx, vy = cy;
-            if (r.wobble) {
-                // THE VIEW UNDER WATER sways: each vertex moved on the screen by waves along
-                // its place there (in clip space, x w: a clipped edge moves with it)
-                const VF sx0 = __riscv_vfmul_vv_f32m2(cx, iw, vl), sy0 = __riscv_vfmul_vv_f32m2(cy, iw, vl);
-                const float A = 3.5f * float(Core::width) / 640.0f;
-                const VF dx = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sy0, 0.035f, vsplat(ls.time * 3.3f, vl), vl), vl), A, vl);
-                const VF dy = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sx0, 0.030f, vsplat(ls.time * 2.7f, vl), vl), vl), A, vl);
-                vx = __riscv_vfmacc_vv_f32m2(cx, dx, cw, vl);
-                vy = __riscv_vfmacc_vv_f32m2(cy, dy, cw, vl);
-            }
-            put(CV_X, vx);  put(CV_Y, vy);  put(CV_Z, cz);  put(CV_W, cw);
-            put(CV_IW, iw);
-            put(CV_SX, __riscv_vfmul_vv_f32m2(vx, iw, vl));
-            put(CV_SY, __riscv_vfmul_vv_f32m2(vy, iw, vl));
             // under water: the place in the world (the caustics), and whether below the
             // water's level (a model half out of it)
             VF wx = px, wy = py, wz = pz;
@@ -764,6 +750,26 @@ namespace GAPI {
                 if (ls.type == 3) below = __riscv_vmfge_vf_f32m2_b16(wy, ls.waterY, vl);
                 put(CV_WX, wx);  put(CV_WZ, wz);  put(CV_CW, vsplat(0.0f, vl));
             }
+            VF vx = cx, vy = cy;
+            if (r.wobble) {
+                // THE WATER SWAYS what is seen through it: each vertex moved on the screen by
+                // waves along its place there (in clip space, x w: a clipped edge moves with
+                // it). The camera under water: all of it; above: what is under water, the
+                // more the deeper (none at the surface: no crack where a pool's walls meet
+                // the room's above it), all of it 256 units down
+                const VF sx0 = __riscv_vfmul_vv_f32m2(cx, iw, vl), sy0 = __riscv_vfmul_vv_f32m2(cy, iw, vl);
+                VF A = vsplat(3.5f * float(Core::width) / 640.0f, vl);
+                if (r.wobbleDeep)
+                    A = __riscv_vfmul_vv_f32m2(A, vclamp(__riscv_vfmul_vf_f32m2(__riscv_vfsub_vf_f32m2(wy, ls.waterY, vl), 1.0f / 256.0f, vl), 0.0f, 1.0f, vl), vl);
+                const VF dx = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sy0, 0.035f, vsplat(ls.time * 3.3f, vl), vl), vl), A, vl);
+                const VF dy = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sx0, 0.030f, vsplat(ls.time * 2.7f, vl), vl), vl), A, vl);
+                vx = __riscv_vfmacc_vv_f32m2(cx, dx, cw, vl);
+                vy = __riscv_vfmacc_vv_f32m2(cy, dy, cw, vl);
+            }
+            put(CV_X, vx);  put(CV_Y, vy);  put(CV_Z, cz);  put(CV_W, cw);
+            put(CV_IW, iw);
+            put(CV_SX, __riscv_vfmul_vv_f32m2(vx, iw, vl));
+            put(CV_SY, __riscv_vfmul_vv_f32m2(vy, iw, vl));
             // the texture coordinates and their warp
             const VF tx = s16(pt), ty = s16(pt + 2), tz = s16(pt + 4), tw = s16(pt + 6);
             put(CV_U, rgba ? __riscv_vfmul_vf_f32m2(tx, tus, vl) : __riscv_vfadd_vf_f32m2(tx, 0.5f, vl));
@@ -823,7 +829,7 @@ namespace GAPI {
                         }
                         if (fxCausticsPixel) {
                             const VF nyw = __riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(__riscv_vfmul_vf_f32m2(nx, ls.my[0], vl), ls.my[1], ny, vl), ls.my[2], nz, vl);
-                            const VF kw = __riscv_vfmul_vf_f32m2(__riscv_vfmax_vf_f32m2(__riscv_vfneg_v_f32m2(nyw, vl), 0.0f, vl), 0.55f, vl);
+                            const VF kw = __riscv_vfmul_vf_f32m2(__riscv_vfmax_vf_f32m2(__riscv_vfneg_v_f32m2(nyw, vl), 0.0f, vl), 0.41f, vl);
                             put(CV_CW, __riscv_vfmerge_vfm_f32m2(kw, 0.0f, __riscv_vmnot_m_b16(below, vl), vl));
                         }
                     }
@@ -1673,9 +1679,10 @@ namespace GAPI {
         r.m.viewport(float(vp.x), float(Core::height - vp.y), float(vp.z), -float(vp.w), 0.0f, 1.0f);
         r.m = r.m * mViewProj * mModel;
         r.flatW = fabsf(r.m.e30) + fabsf(r.m.e31) + fabsf(r.m.e32) < 1e-6f * fabsf(r.m.e33);
-        r.wobble = fxWobble && (viewUnderwater || fxTest) && Core::pass == Core::passCompose && !r.flatW;
         setupLighting(r.ls);
         frameUnderwater |= r.ls.uw;
+        r.wobble = fxWobble && (viewUnderwater || fxTest || r.ls.uw) && Core::pass == Core::passCompose && !r.flatW;
+        r.wobbleDeep = !(viewUnderwater || fxTest);
 
         // the vertices it names (a room's are a run of the level's one mesh)
         int minIndex = 65535, maxIndex = 0;
