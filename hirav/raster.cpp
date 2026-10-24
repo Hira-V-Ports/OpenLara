@@ -182,6 +182,7 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		float uf, vf;
 		if (t.flags & F_WARP) { uf = at(t.uw, fx, fy) / at(t.qu, fx, fy); vf = at(t.vw, fx, fy) / at(t.qv, fx, fy); }
 		else { const float w = 1.0f / iw; uf = at(t.uw, fx, fy) * w; vf = at(t.vw, fx, fy) * w; }
+		const float ufr = uf, vfr = vf;            // (before the ripple: the next frame's takes its offset)
 		if ((t.fx & (FX_RIPPLE | FX_SWIM)) && t.mode == TILE)
 		{
 			const float u0 = uf, amp = (t.fx & FX_SWIM) ? at(t.ww, fx, fy) : 1.5f;
@@ -221,14 +222,30 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		{
 			const uint64_t *lv = static_cast<const Mip *>(t.tex)->level[level];
 			const int sh = 8 - level, msk = (256 >> level) - 1;
-			const uint64_t top = lv[((v0 & msk) << sh) | (u0 & msk)];
-			if (g_filter)
+			auto sample = [&](int su0, int sv0, uint32_t sfu, uint32_t sfv) {
+				const uint64_t top = lv[((sv0 & msk) << sh) | (su0 & msk)];
+				if (!g_filter) return uint32_t(top);
+				const uint64_t bot = lv[(((sv0 & msk) + 1) << sh) | (su0 & msk)];   // (the level's last row is its first again)
+				return bilin(uint32_t(top), uint32_t(top >> 32), uint32_t(bot), uint32_t(bot >> 32), sfu, sfv);
+			};
+			c = sample(u0, v0, fu, fv);
+			if (t.fx & FX_FADE)
 			{
-				const uint64_t bot = lv[(((v0 & msk) + 1) << sh) | (u0 & msk)];      // (the level's last row is its first again)
-				c = bilin(uint32_t(top), uint32_t(top >> 32), uint32_t(bot), uint32_t(bot >> 32), fu, fv);
+				// the next frame, mixed in (run_rvv())
+				const bool warp = t.flags & F_WARP;
+				float u2 = warp ? at(t.uw2, fx, fy) / at(t.qu, fx, fy) : at(t.uw2, fx, fy) / iw;
+				float v2 = warp ? at(t.vw2, fx, fy) / at(t.qv, fx, fy) : at(t.vw2, fx, fy) / iw;
+				u2 += uf - ufr;  v2 += vf - vfr;           // (the ripple's offset, as the frame's)
+				const float inset = 0.5f * float((1 << level) - 1);
+				float lo = t.u0b + inset, hi = t.u1b - inset;
+				if (lo > hi) lo = hi = 0.5f * (t.u0b + t.u1b);
+				u2 = u2 < lo ? lo : u2 > hi ? hi : u2;
+				lo = t.v0b + inset;  hi = t.v1b - inset;
+				if (lo > hi) lo = hi = 0.5f * (t.v0b + t.v1b);
+				v2 = v2 < lo ? lo : v2 > hi ? hi : v2;
+				const int iu2 = floor_i(u2 * k - h), iv2 = floor_i(v2 * k - h);
+				c = lerp_b(c, sample(iu2 >> 7, iv2 >> 7, uint32_t(iu2 & 127), uint32_t(iv2 & 127)), t.fade);
 			}
-			else
-				c = uint32_t(top);
 			// the tile's hole: the alpha under half; blended (run_rvv()), none at all
 			const bool soft = t.soft;
 			if (soft ? !(c >> 24) : (c >> 24) < 128) return;
@@ -400,6 +417,10 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	const bool caus = (t.fx & FX_CAUSTICS) && t.caustic && !rgba, ripple = (t.fx & FX_RIPPLE) && tile;
 	const bool swim = (t.fx & FX_SWIM) && tile;
 	const Plane pww = t.ww;
+	// an animated texture's next frame, mixed in (FX_FADE): its planes and rectangle
+	const bool fade = (t.fx & FX_FADE) && tile;
+	const Plane puw2 = t.uw2, pvw2 = t.vw2;
+	const uint32_t fadek = t.fade;
 	const Plane pcx = t.cx, pcz = t.cz, pcw = t.cw;
 	const uint8_t *ctex = t.caustic;
 	const float rt = t.time;
@@ -420,6 +441,9 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	float ulo = t.u0 + inset, uhi = t.u1 - inset, vlo = t.v0 + inset, vhi = t.v1 - inset;
 	if (ulo > uhi) ulo = uhi = 0.5f * (t.u0 + t.u1);
 	if (vlo > vhi) vlo = vhi = 0.5f * (t.v0 + t.v1);
+	float ulo2 = t.u0b + inset, uhi2 = t.u1b - inset, vlo2 = t.v0b + inset, vhi2 = t.v1b - inset;
+	if (ulo2 > uhi2) ulo2 = uhi2 = 0.5f * (t.u0b + t.u1b);
+	if (vlo2 > vhi2) vlo2 = vhi2 = 0.5f * (t.v0b + t.v1b);
 	const uint32_t *px = L.px;
 	uint32_t *colp = L.col;
 	float *depp = L.dep;
@@ -453,14 +477,15 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			if (warp) { wu = recip(plane(pqu)); wv = recip(plane(pqv)); }
 			else wu = wv = recip(iw);
 			vf u = __riscv_vfmul_vv_f32m2(uw, wu, vl), v = __riscv_vfmul_vv_f32m2(vw, wv, vl);
+			vf du = fx, dv = fx;                  // (the ripple's, kept for the next frame's too)
 			if (ripple || swim)
 			{
 				// the water's surface (1.5 texels), or what is under it seen from above
 				// (as the plane says: none at the surface): each coordinate moved by a
 				// wave along the other, 32 texels long, drifting
 				const vf amp = swim ? plane(pww) : __riscv_vfmv_v_f_f32m2(1.5f, vl);
-				const vf du = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(v, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.0f, vl), vl), vl), amp, vl);
-				const vf dv = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(u, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.6f, vl), vl), vl), amp, vl);
+				du = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(v, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.0f, vl), vl), vl), amp, vl);
+				dv = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(u, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.6f, vl), vl), vl), amp, vl);
 				u = __riscv_vfadd_vv_f32m2(u, du, vl);
 				v = __riscv_vfadd_vv_f32m2(v, dv, vl);
 			}
@@ -506,22 +531,36 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			}
 			else
 			{
-				// A TILE: a texel's pair is 8 bytes, at ((v & mask) << (8 - level) | (u & mask)) x 8;
-				// the row below it one row on (the level's last row is its first again)
+				// A TILE, sampled at (su, sv): a texel's pair is 8 bytes, at ((v & mask) << (8 - level)
+				// | (u & mask)) x 8; the row below it one row on (the level's last row is its first again)
 				const uint64_t *t64 = static_cast<const uint64_t *>(tex);
-				const vu col8 = __riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(u0), msk, vl), 3, vl);
-				const vu top = __riscv_vadd_vv_u32m2(__riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(
-					__riscv_vreinterpret_v_i32m2_u32m2(v0), msk, vl), sh3, vl), col8, vl);
-				const vuint64m4_t pt = g_fake_tex ? __riscv_vwmulu_vx_u64m4(top, 0x01010101u, vl) : __riscv_vluxei32_v_u64m4_m(m, t64, top, vl);
-				if (filter)
-				{
+				auto sample = [&](vf su, vf sv) {
+					const vi su7 = __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmsub_vf_f32m2(su, kf, __riscv_vfmv_v_f_f32m2(half, vl), vl), __RISCV_FRM_RDN, vl);
+					const vi sv7 = __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmsub_vf_f32m2(sv, kf, __riscv_vfmv_v_f_f32m2(half, vl), vl), __RISCV_FRM_RDN, vl);
+					const vu su0 = __riscv_vreinterpret_v_i32m2_u32m2(__riscv_vsra_vx_i32m2(su7, 7, vl));
+					const vu sv0 = __riscv_vreinterpret_v_i32m2_u32m2(__riscv_vsra_vx_i32m2(sv7, 7, vl));
+					const vu col8 = __riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(su0, msk, vl), 3, vl);
+					const vu top = __riscv_vadd_vv_u32m2(__riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(sv0, msk, vl), sh3, vl), col8, vl);
+					const vuint64m4_t pt = g_fake_tex ? __riscv_vwmulu_vx_u64m4(top, 0x01010101u, vl) : __riscv_vluxei32_v_u64m4_m(m, t64, top, vl);
+					if (!filter) return __riscv_vnsrl_wx_u32m2(pt, 0, vl);
 					const vu bot = __riscv_vadd_vx_u32m2(top, rowb, vl);
 					const vuint64m4_t pb2 = g_fake_tex ? __riscv_vwmulu_vx_u64m4(bot, 0x01010101u, vl) : __riscv_vluxei32_v_u64m4_m(m, t64, bot, vl);
-					c = vbilin(__riscv_vnsrl_wx_u32m2(pt, 0, vl), __riscv_vnsrl_wx_u32m2(pt, 32, vl),
-					           __riscv_vnsrl_wx_u32m2(pb2, 0, vl), __riscv_vnsrl_wx_u32m2(pb2, 32, vl), fu, fv, vl);
+					return vbilin(__riscv_vnsrl_wx_u32m2(pt, 0, vl), __riscv_vnsrl_wx_u32m2(pt, 32, vl),
+					              __riscv_vnsrl_wx_u32m2(pb2, 0, vl), __riscv_vnsrl_wx_u32m2(pb2, 32, vl),
+					              __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(su7), 127, vl),
+					              __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(sv7), 127, vl), vl);
+				};
+				c = sample(u, v);
+				if (fade)
+				{
+					// the next frame, from its own coordinates (rippled alike, kept inside its
+					// own rectangle), mixed in: the texture flows from frame to frame
+					vf u2 = __riscv_vfmul_vv_f32m2(plane(puw2), wu, vl), v2 = __riscv_vfmul_vv_f32m2(plane(pvw2), wv, vl);
+					if (ripple || swim) { u2 = __riscv_vfadd_vv_f32m2(u2, du, vl);  v2 = __riscv_vfadd_vv_f32m2(v2, dv, vl); }
+					u2 = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(u2, ulo2, vl), uhi2, vl);
+					v2 = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(v2, vlo2, vl), vhi2, vl);
+					c = vlerp_b(c, sample(u2, v2), __riscv_vmv_v_x_u32m2(fadek, vl), vl);
 				}
-				else
-					c = __riscv_vnsrl_wx_u32m2(pt, 0, vl);
 				// the tile's hole: the (filtered) alpha under half; blended, none at all
 				ta = __riscv_vsrl_vx_u32m2(c, 24, vl);
 				m = __riscv_vmand_mm_b16(m, soft ? __riscv_vmsne_vx_u32m2_b16(ta, 0, vl) : __riscv_vmsgeu_vx_u32m2_b16(ta, 128, vl), vl);

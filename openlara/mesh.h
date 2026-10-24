@@ -98,6 +98,15 @@ struct MeshBuilder {
     Texture   *atlas;
     TR::Level *level;
 
+#ifdef _OS_HIRAV
+    // HIRAV: an animated texture's next frame, for the back end's crossfade (hirav/gapi_hv.h):
+    // the dynamic faces built again from the texture that will be in their place after the
+    // next shift (their corners' coordinates alone used), and that texture for each
+    Vertex    dynNext[DYN_MESH_FACES * 3];
+    Index     dynNextIdx[DYN_MESH_FACES * 3];
+    int16     *animNext;                  // an object texture's next in its sequence, or -1
+#endif
+
 // level
     struct Geometry {
         int       count;
@@ -188,6 +197,16 @@ struct MeshBuilder {
     };
 
     MeshBuilder(TR::Level *level, Texture *atlas) : atlas(atlas), level(level) {
+    #ifdef _OS_HIRAV
+        animNext = new int16[max(1, int(level->objectTexturesCount))];
+        memset(animNext, 0xFF, sizeof(int16) * max(1, int(level->objectTexturesCount)));
+        for (int i = 0; i < level->animTexturesCount; i++) {
+            const TR::AnimTexture &a = level->animTextures[i];
+            for (int j = 0; j < a.count; j++)
+                if (a.textures[j] < level->objectTexturesCount)
+                    animNext[a.textures[j]] = int16(a.textures[(j + 1) % a.count]);
+        }
+    #endif
         dynMesh = new Mesh(NULL, COUNT(dynIndices), NULL, COUNT(dynVertices), 1, true);
         dynRange.vStart = 0;
         dynRange.iStart = 0;
@@ -648,6 +667,9 @@ struct MeshBuilder {
     }
 
     ~MeshBuilder() {
+    #ifdef _OS_HIRAV
+        delete[] animNext;
+    #endif
         for (int i = 0; i < level->roomsCount; i++)
             for (int j = 0; j < COUNT(rooms[i].dynamic); j++)
                 delete[] rooms[i].dynamic[j].faces;
@@ -1449,6 +1471,9 @@ struct MeshBuilder {
                     #endif
                         ) {
                         atlas->bindTile(tile, clut);
+                    #ifdef _OS_HIRAV
+                        GAPI::animNext(dynNext);
+                    #endif
                         renderBuffer(dynIndices, iCount, dynVertices, vCount);
                         tile = t.tile;
                         clut = t.clut;
@@ -1461,12 +1486,26 @@ struct MeshBuilder {
                 }
             #endif
 
+            #ifdef _OS_HIRAV
+                {
+                    // HIRAV: the face's next frame, at the same corners (in the same tile, or none)
+                    const int nx = animNext[f.flags.texture];
+                    TR::TextureInfo tn = (nx >= 0 && level->objectTextures[nx].tile == t.tile) ? level->objectTextures[nx] : t;
+                    int ni = iCount, nv = vCount;
+                    addFace(dynNextIdx, ni, nv, vStart, dynNext, f, &tn,
+                            d.vertices[f.vertices[0]].pos, d.vertices[f.vertices[1]].pos,
+                            d.vertices[f.vertices[2]].pos, d.vertices[f.vertices[3]].pos);
+                }
+            #endif
                 ADD_ROOM_FACE(dynIndices, iCount, vCount, vStart, dynVertices, f, t);
             }
 
             if (iCount) {
             #ifdef SPLIT_BY_TILE
                 atlas->bindTile(tile, clut);
+            #endif
+            #ifdef _OS_HIRAV
+                GAPI::animNext(dynNext);
             #endif
                 renderBuffer(dynIndices, iCount, dynVertices, vCount);
             }

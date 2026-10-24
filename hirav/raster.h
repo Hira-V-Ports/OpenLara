@@ -84,6 +84,9 @@ struct Tri {
 	Plane cx, cz, cw;            // FX_CAUSTICS: the world's x/w and z/w, and the caustics' weight
 	                             // (light units for a byte of 255; screen-linear)
 	Plane ww;                    // FX_SWIM: how far the texture swims, texels (screen-linear)
+	Plane uw2, vw2;              // FX_FADE: the next frame's u/w, v/w (warped as uw, vw)
+	float u0b, u1b, v0b, v1b;    // FX_FADE: its rectangle, as u0..v1
+	uint8_t fade;                // FX_FADE: how much of it, 0..128
 	const int16_t *sway;         // the view under water: each row's shift across, pixels (a wave down
 	                             // the screen, made once a frame), or none. A row, not a vertex:
 	                             // every triangle on it moves alike, so no edge parts
@@ -111,6 +114,8 @@ enum Fx : uint8_t {
 	                          // pixel's place in the world (cx, cz), by cw: an underwater floor's
 	FX_RIPPLE   = 2,          // TILE: the texture's coordinates rippled (the water's surface)
 	FX_SWIM     = 4,          // TILE: likewise, by the plane ww (what is under water, seen from above)
+	FX_FADE     = 8,          // TILE: an animated texture -- its next frame (uw2, vw2, in its own
+	                          // rectangle u0b..v1b) mixed in by `fade`, so it flows, not steps
 };
 
 // THE CAUSTICS: 128 x 128 bytes of light, tiling a square of the world 2048 units a side,

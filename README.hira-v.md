@@ -113,6 +113,11 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
   surface, all 256 units down); the
   water's **surface ripples** (its texture coordinates, a pixel at a time). Measured with
   everything as if under water (`water_test`): ~+0.4 ms preparing, ~+0.3 ms drawing.
+- **Animated textures flow** (`anim_fade`): the game steps one (the water's surface,
+  waterfalls, lava) to its next frame every sixth of a second; each of its faces is built
+  again from the frame to come (`mesh.h`, HIRAV), and drawn with that frame mixed in by how
+  far to it the clock is (`level.h`) -- a second sample, its own coordinates and rectangle,
+  on those faces alone.
 - **The blob shadows** and **the inventory over the blurred, grayed game** (the GL path's;
   the FFP had neither): `level.h` and `inventory.h`, marked `HIRAV:`. The background is made
   as the inventory opens, every step on all the threads (~4.4 ms).
@@ -148,11 +153,12 @@ Every one is marked `HIRAV:` in the source.
 - `core.h`: the `__HIRAV__` platform; `gapi_hv.h` in place of `gapi/sw.h`.
 - `cache.h`: the shader cache tells the back end the pass and kind of geometry it binds,
   and whether it is under water.
+- `mesh.h`: an animated texture's faces also built from its next frame, for the crossfade.
 - `inventory.h`: the title's quad not scaled by 1/32767 (the PSP's GPU reads 16-bit
   coordinates normalised; ours, as GL, as they are); the in-game inventory's background
   captured from the last frame, and drawn.
 - `level.h`: the blob shadows drawn; every tile's mip chain made as the level loads; whether
-  the camera is under water, for the back end.
+  the camera is under water, and how far to an animated texture's next frame, for the back end.
 - `sound.h`: a music track decoded from its file as it plays.
 - `video.h`: the frame copied by the vector unit.
 
@@ -163,7 +169,7 @@ under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--second
 report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
 (640x480; any shape: 960x540 holds 60 frames a second with room to spare, 928x696 is the
 largest 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`,
-`caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, and for measuring `threads`,
+`caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, and for measuring `threads`,
 `vector`, `bench`, `water_test` (every room and the view as if under water),
 `replay = N` (frame N redrawn on one thread, whole and in parts: the game stops for it) and
 `dump = N` (frame N's draws, a line each). Every five

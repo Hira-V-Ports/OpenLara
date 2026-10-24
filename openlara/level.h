@@ -2300,6 +2300,9 @@ struct Level : IGame {
                     level.shiftAnimTex();
                     animTexTimer -= timeStep;
                 }
+            #ifdef _OS_HIRAV
+                GAPI::animPhase = animTexTimer / timeStep;   // HIRAV: how far to the next frame (the crossfade)
+            #endif
 
                 updateEffect();
 

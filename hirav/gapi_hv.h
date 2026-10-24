@@ -64,6 +64,14 @@ namespace GAPI {
     // under (`wobble`: the original game's); the water's surface ripples (`ripple`)
     int fxCausticsVertex = 1, fxCausticsPixel = 1, fxWobble = 1, fxRipple = 1;
     int fxTest = 0;                       // (`water_test`: every room and the view as if under water)
+
+    // AN ANIMATED TEXTURE FLOWS (`anim_fade`): the game steps it to its next frame every
+    // sixth of a second; the faces are drawn with that next frame mixed in by how far to
+    // it the clock is (mesh.h and level.h, HIRAV, hand over the frames and the phase)
+    int fxFade = 1;
+    float animPhase = 0.0f;
+    const ::Vertex *animNextVB = NULL;    // the next draw's next frames (a dynamic mesh's), or none
+    inline void animNext(const ::Vertex *v) { animNextVB = fxFade ? v : NULL; }
     uint8   swCaustic[ra::kCausticSize * ra::kCausticSize];
     bool    frameUnderwater = false;      // a draw under water this frame: the caustics made
     // THE VIEW UNDER WATER sways: each row of the picture shifted across by a wave down
@@ -390,6 +398,7 @@ namespace GAPI {
         uint16        tw, th;
         bool          warp;
         bool          soft;               // ra::Tri::soft
+        bool          fade;               // the next frame's coordinates are the vertices' (FX_FADE)
         short4        clip;
     };
 
@@ -398,6 +407,8 @@ namespace GAPI {
         Draw          d;
         bool          colored, mayWarp, shading;
         bool          flatW;              // w the same for every vertex: no perspective (emit())
+        bool          anim;               // `anim_fade`: its next frames in frameNextTC (at vOff), mixed in
+        uint8         fadeK;              //   by this much, 0..128
         bool          sway;               // `wobble`: the view is under water: its rows sway (ra::Tri::sway)
         bool          swim;               // ...or this is under water, seen from above: its texture swims
         int           cull;
@@ -423,6 +434,7 @@ namespace GAPI {
     Item   *frameItems = NULL;  int frameItemCount = 0, frameItemCap = 0;
     Vertex *frameVerts = NULL;  int frameVertCount = 0, frameVertCap = 0;   // dynamic meshes' copies
     Index  *frameIdx   = NULL;  int frameIdxCount  = 0, frameIdxCap  = 0;
+    short4 *frameNextTC = NULL; int frameNextCap = 0;                       // their next frames' coordinates, where animated
 
     inline void pushClear(bool color, bool depth) {
         grow(frameItems, frameItemCap, frameItemCount + 1);
@@ -446,6 +458,7 @@ namespace GAPI {
         float sx, sy, iw;         // on the screen (x/w, y/w) and 1/w: set with the position when w > 0
         float wx, wz, cw;         // under water: the world's x and z, the caustics' weight
         float ww;                 // seen from above: how far the texture swims, texels
+        float u2, v2;             // an animated texture: its next frame's coordinates
     };
 
     inline CV lerp(const CV &p, const CV &q, float t) {
@@ -497,7 +510,7 @@ namespace GAPI {
     // holds, a value an array (CV's order), small and so always in the cache. (The
     // whole frame's in arrays of their own cost more in cache misses than the work.)
     enum { V_COUNT = int(sizeof(CV) / sizeof(float)), kWindow = 512 };
-    enum { CV_X, CV_Y, CV_Z, CV_W, CV_U, CV_V, CV_QU, CV_QV, CV_L, CV_F, CV_R, CV_G, CV_B, CV_A, CV_SX, CV_SY, CV_IW, CV_WX, CV_WZ, CV_CW, CV_WW };
+    enum { CV_X, CV_Y, CV_Z, CV_W, CV_U, CV_V, CV_QU, CV_QV, CV_L, CV_F, CV_R, CV_G, CV_B, CV_A, CV_SX, CV_SY, CV_IW, CV_WX, CV_WZ, CV_CW, CV_WW, CV_U2, CV_V2 };
 
     inline void cvFrom(CV &o, float *const *a, int i) {
         float *d = &o.x;
@@ -630,6 +643,20 @@ namespace GAPI {
             plane(t.ww, sx, sy, a.ww, b.ww, c.ww, inv);
         }
         t.sway = r.sway ? swSway : NULL;
+        if (d.fade && d.mode == ra::TILE && r.fadeK) {
+            // an animated texture: its next frame's planes (warped as the frame's) and rectangle
+            t.fx  |= ra::FX_FADE;
+            t.fade = r.fadeK;
+            if (d.warp) {
+                plane(t.uw2, sx, sy, a.u2 * a.qu * iw[0], b.u2 * b.qu * iw[1], c.u2 * c.qu * iw[2], inv);
+                plane(t.vw2, sx, sy, a.v2 * a.qv * iw[0], b.v2 * b.qv * iw[1], c.v2 * c.qv * iw[2], inv);
+            } else {
+                plane(t.uw2, sx, sy, a.u2 * iw[0], b.u2 * iw[1], c.u2 * iw[2], inv);
+                plane(t.vw2, sx, sy, a.v2 * iw[0], b.v2 * iw[1], c.v2 * iw[2], inv);
+            }
+            t.u0b = min(a.u2, min(b.u2, c.u2));  t.u1b = max(a.u2, max(b.u2, c.u2));
+            t.v0b = min(a.v2, min(b.v2, c.v2));  t.v1b = max(a.v2, max(b.v2, c.v2));
+        }
     }
 
     // A vertex, by the scalar code (the vector unit's, vertexBlock(), does the same)
@@ -675,6 +702,7 @@ namespace GAPI {
             o.r = o.g = o.b = 255.0f;
             o.a = float(v.light.w) * r.alphaMat;
         }
+        o.u2 = o.u;  o.v2 = o.v;             // (and the crossfade)
         const float *s = &o.x;
         for (int k = 0; k < V_COUNT; k++) out[k][at] = s[k];
     }
@@ -714,7 +742,7 @@ namespace GAPI {
 
     // n vertices of a recorded draw, from vb, into out[][0, n), 32 at a time:
     // vertexOne() in lanes (shade() too), the vertices' fields read with strided loads
-    void vertexBlock(const Rec &r, const Vertex *vb, int n, float *const *out) {
+    void vertexBlock(const Rec &r, const Vertex *vb, int n, float *const *out, const short4 *tc) {
         const Draw &d = r.d;
         const LightSetup &ls = r.ls;
         const mat4 &m = r.m;
@@ -775,6 +803,12 @@ namespace GAPI {
             put(CV_V, rgba ? __riscv_vfmul_vf_f32m2(ty, tvs, vl) : __riscv_vfadd_vf_f32m2(ty, 0.5f, vl));
             put(CV_QU, __riscv_vfmerge_vfm_f32m2(__riscv_vfmul_vf_f32m2(tz, 1.0f / 32767.0f, vl), 1.0f, __riscv_vmfle_vf_f32m2_b16(tz, 0.0f, vl), vl));
             put(CV_QV, __riscv_vfmerge_vfm_f32m2(__riscv_vfmul_vf_f32m2(tw, 1.0f / 32767.0f, vl), 1.0f, __riscv_vmfle_vf_f32m2_b16(tw, 0.0f, vl), vl));
+            if (tc) {
+                // the next frame's coordinates (an animated texture), as the frame's
+                const int16_t *t16 = reinterpret_cast<const int16_t*>(tc + i);
+                put(CV_U2, __riscv_vfadd_vf_f32m2(__riscv_vfwcvt_f_x_v_f32m2(__riscv_vlse16_v_i16m1(t16, 8, vl), vl), 0.5f, vl));
+                put(CV_V2, __riscv_vfadd_vf_f32m2(__riscv_vfwcvt_f_x_v_f32m2(__riscv_vlse16_v_i16m1(t16 + 1, 8, vl), vl), 0.5f, vl));
+            }
             // the light and the colour
             const VU col = word(offsetof(Vertex, color)), lit = word(offsetof(Vertex, light));
             VF l = vsplat(128.0f, vl), f = vsplat(1.0f, vl);
@@ -878,20 +912,21 @@ namespace GAPI {
         }
     }
 #else
-    void vertexBlock(const Rec &r, const Vertex *vb, int n, float *const *out) {
+    void vertexBlock(const Rec &r, const Vertex *vb, int n, float *const *out, const short4 *tc) {
+        (void)tc;
         for (int i = 0; i < n; i++) vertexOne(r, vb[i], out, i);
     }
 #endif
 
     // Triangles [from, to) of a recorded draw made into faces, in thread `wk`'s list,
     // their vertices those named lo .. hi (fewer than kWindow)
-    void triangles(Worker &wk, const Rec &r, const Vertex *vb, const Index *ib, int from, int to, int lo, int hi) {
+    void triangles(Worker &wk, const Rec &r, const Vertex *vb, const Index *ib, int from, int to, int lo, int hi, const short4 *tc) {
         const Draw   &d  = r.d;
         const short4 clip = d.clip;
         const float cx0 = clip.x, cx1 = clip.z, cy0 = clip.y, cy1 = clip.w;
         // the vertices, into the scratch: vertex `index` at [index - lo]
         float *const *A = wk.sv;
-        vertexBlock(r, vb + lo, hi - lo + 1, A);
+        vertexBlock(r, vb + lo, hi - lo + 1, A, tc ? tc + lo : NULL);
         if (prepStop == 1) return;
         const int base = -lo;
 
@@ -1013,6 +1048,7 @@ namespace GAPI {
 
             // a warped face: its q differ (a trapezoid's); else the plain perspective path
             Draw dd = d;
+            dd.fade = tc != NULL;
             const bool flatFace = d.mode == ra::FLAT || (r.colored && vb[ib[i]].color.w == 142);
             if (flatFace) dd.mode = ra::FLAT;
             dd.warp = !flatFace && r.mayWarp && (fabsf(p[0].qu - 1.0f) > 1e-3f || fabsf(p[0].qv - 1.0f) > 1e-3f ||
@@ -1045,7 +1081,9 @@ namespace GAPI {
             lo = min(lo, int(ib[i]));
             hi = max(hi, int(ib[i]));
         }
-        if (hi - lo < kWindow) { triangles(wk, r, vb, ib, from, to, lo, hi); return; }
+        // an animated draw's next frames, beside its vertices
+        const short4 *tc = r.anim ? frameNextTC + r.vOff - r.vMin : NULL;
+        if (hi - lo < kWindow) { triangles(wk, r, vb, ib, from, to, lo, hi, tc); return; }
         if (to - from > 1) {
             const int mid = (from + to) / 2;
             trianglePart(wk, r, from, mid);
@@ -1054,7 +1092,7 @@ namespace GAPI {
         }
         const Vertex v3[3] = { vb[ib[3 * from]], vb[ib[3 * from + 1]], vb[ib[3 * from + 2]] };
         static const Index i3[3] = { 0, 1, 2 };
-        triangles(wk, r, v3, i3, 0, 1, 0, 2);
+        triangles(wk, r, v3, i3, 0, 1, 0, 2, NULL);
     }
 
 // ---- the frame: drawn ---------------------------------------------------------------
@@ -1502,6 +1540,7 @@ namespace GAPI {
         fxWobble         = plat_setting("wobble", 1);
         fxRipple         = plat_setting("ripple", 1);
         fxTest           = plat_setting("water_test", 0);
+        fxFade           = plat_setting("anim_fade", 1);
         LOG("Renderer : %s\n", "Hira-V (perspective-correct, depth, RVV, prepared and drawn over the harts)");
         support.texNPOT = true;
     }
@@ -1525,6 +1564,7 @@ namespace GAPI {
         delete[] frameItems;
         delete[] frameVerts;
         delete[] frameIdx;
+        delete[] frameNextTC;
         delete[] frameCmds;
         delete[] frameBin;
         delete[] frameBinStart;
@@ -1671,12 +1711,15 @@ namespace GAPI {
         d.clip = swClipRect;
         d.warp = false;
         d.soft = false;
+        d.fade = false;
 
         grow(frameRecs, frameRecCap, frameRecCount + 1);
         const int k = frameRecCount++;
         Rec &r = frameRecs[k];
         r.d        = d;
         r.colored  = colored || d.mode == ra::TILE;     // its faces' colour.w to be looked at
+        r.anim     = false;
+        r.fadeK    = 0;
         r.mayWarp  = d.mode != ra::RGBA && shaderType != 0 /* Shader::SPRITE: shader.h comes after this file */ &&
                      (Core::pass == Core::passCompose || Core::pass == Core::passAmbient);
         r.shading  = swShading;
@@ -1707,6 +1750,14 @@ namespace GAPI {
             grow(frameVerts, frameVertCap, frameVertCount + r.vCount);
             grow(frameIdx, frameIdxCap, frameIdxCount + r.iCount);
             ra::copy(frameVerts + frameVertCount, vb + minIndex, sizeof(Vertex) * r.vCount);
+            if (animNextVB) {
+                // an animated texture's faces: their next frame's coordinates beside them
+                grow(frameNextTC, frameNextCap, frameVertCount + r.vCount);
+                const ::Vertex *nv = animNextVB + range.vStart + minIndex;
+                for (int i = 0; i < r.vCount; i++) frameNextTC[frameVertCount + i] = nv[i].texCoord;
+                r.anim  = true;
+                r.fadeK = uint8(clamp(animPhase, 0.0f, 1.0f) * 128.0f);
+            }
             ra::copy(frameIdx + frameIdxCount, ib, sizeof(Index) * r.iCount);
             r.vb = NULL;
             r.ib = NULL;
@@ -1720,6 +1771,7 @@ namespace GAPI {
             r.vOff = r.iOff = 0;
         }
         r.tFirst = r.tCount = 0;
+        animNextVB = NULL;                // (handed over for this draw alone)
 
         grow(frameItems, frameItemCap, frameItemCount + 1);
         Item &it = frameItems[frameItemCount++];
