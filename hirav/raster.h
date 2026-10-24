@@ -83,6 +83,10 @@ struct Tri {
 	float time;                  // FX_RIPPLE: the clock, seconds
 	Plane cx, cz, cw;            // FX_CAUSTICS: the world's x/w and z/w, and the caustics' weight
 	                             // (light units for a byte of 255; screen-linear)
+	Plane ww;                    // FX_SWIM: how far the texture swims, texels (screen-linear)
+	const int16_t *sway;         // the view under water: each row's shift across, pixels (a wave down
+	                             // the screen, made once a frame), or none. A row, not a vertex:
+	                             // every triangle on it moves alike, so no edge parts
 	const uint8_t *caustic;      // FX_CAUSTICS: kCausticSize squared
 	Plane iw;                    // 1/w
 	Plane dz;                    // F_ZDEPTH: the depth, nearer larger (0: nothing drawn), for a
@@ -106,6 +110,7 @@ enum Fx : uint8_t {
 	FX_CAUSTICS = 1,          // TILE, FLAT: light added from the caustics (Tri::caustic) at the
 	                          // pixel's place in the world (cx, cz), by cw: an underwater floor's
 	FX_RIPPLE   = 2,          // TILE: the texture's coordinates rippled (the water's surface)
+	FX_SWIM     = 4,          // TILE: likewise, by the plane ww (what is under water, seen from above)
 };
 
 // THE CAUSTICS: 128 x 128 bytes of light, tiling a square of the world 2048 units a side,

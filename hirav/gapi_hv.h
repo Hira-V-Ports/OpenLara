@@ -66,6 +66,10 @@ namespace GAPI {
     int fxTest = 0;                       // (`water_test`: every room and the view as if under water)
     uint8   swCaustic[ra::kCausticSize * ra::kCausticSize];
     bool    frameUnderwater = false;      // a draw under water this frame: the caustics made
+    // THE VIEW UNDER WATER sways: each row of the picture shifted across by a wave down
+    // the screen (ra::Tri::sway), made once a frame when a draw sways
+    int16   *swSway = NULL;  int swSwayCap = 0;
+    bool    frameSway = false;
 
     template <typename T>
     inline T* grow(T *&a, int &cap, int need) {
@@ -394,8 +398,8 @@ namespace GAPI {
         Draw          d;
         bool          colored, mayWarp, shading;
         bool          flatW;              // w the same for every vertex: no perspective (emit())
-        bool          wobble;             // its vertices sway (`wobble`): the view is under water, or
-        bool          wobbleDeep;         // it is, seen from above: as deep as they are below the surface
+        bool          sway;               // `wobble`: the view is under water: its rows sway (ra::Tri::sway)
+        bool          swim;               // ...or this is under water, seen from above: its texture swims
         int           cull;
         float         alphaMat;
         mat4          m;                  // viewport x view-projection x model
@@ -441,6 +445,7 @@ namespace GAPI {
         float r, g, b, a;         // 0..255
         float sx, sy, iw;         // on the screen (x/w, y/w) and 1/w: set with the position when w > 0
         float wx, wz, cw;         // under water: the world's x and z, the caustics' weight
+        float ww;                 // seen from above: how far the texture swims, texels
     };
 
     inline CV lerp(const CV &p, const CV &q, float t) {
@@ -492,7 +497,7 @@ namespace GAPI {
     // holds, a value an array (CV's order), small and so always in the cache. (The
     // whole frame's in arrays of their own cost more in cache misses than the work.)
     enum { V_COUNT = int(sizeof(CV) / sizeof(float)), kWindow = 512 };
-    enum { CV_X, CV_Y, CV_Z, CV_W, CV_U, CV_V, CV_QU, CV_QV, CV_L, CV_F, CV_R, CV_G, CV_B, CV_A, CV_SX, CV_SY, CV_IW, CV_WX, CV_WZ, CV_CW };
+    enum { CV_X, CV_Y, CV_Z, CV_W, CV_U, CV_V, CV_QU, CV_QV, CV_L, CV_F, CV_R, CV_G, CV_B, CV_A, CV_SX, CV_SY, CV_IW, CV_WX, CV_WZ, CV_CW, CV_WW };
 
     inline void cvFrom(CV &o, float *const *a, int i) {
         float *d = &o.x;
@@ -620,13 +625,18 @@ namespace GAPI {
             plane(t.cw, sx, sy, a.cw, b.cw, c.cw, inv);
         }
         if (d.soft && fxRipple) t.fx |= ra::FX_RIPPLE;
+        if (r.swim) {
+            t.fx |= ra::FX_SWIM;
+            plane(t.ww, sx, sy, a.ww, b.ww, c.ww, inv);
+        }
+        t.sway = r.sway ? swSway : NULL;
     }
 
     // A vertex, by the scalar code (the vector unit's, vertexBlock(), does the same)
     void vertexOne(const Rec &r, const Vertex &v, float *const *out, int at) {
         const Draw &d = r.d;
         CV o;
-        o.wx = o.wz = o.cw = 0.0f;           // (the water's effects: the vector unit's alone)
+        o.wx = o.wz = o.cw = o.ww = 0.0f;    // (the water's effects: the vector unit's alone)
         const vec4 c = r.m * vec4(float(v.coord.x), float(v.coord.y), float(v.coord.z), 1.0f);
         o.x = c.x;  o.y = c.y;  o.z = c.z;  o.w = c.w;
         project(o);
@@ -750,26 +760,15 @@ namespace GAPI {
                 if (ls.type == 3) below = __riscv_vmfge_vf_f32m2_b16(wy, ls.waterY, vl);
                 put(CV_WX, wx);  put(CV_WZ, wz);  put(CV_CW, vsplat(0.0f, vl));
             }
-            VF vx = cx, vy = cy;
-            if (r.wobble) {
-                // THE WATER SWAYS what is seen through it: each vertex moved on the screen by
-                // waves along its place there (in clip space, x w: a clipped edge moves with
-                // it). The camera under water: all of it; above: what is under water, the
-                // more the deeper (none at the surface: no crack where a pool's walls meet
-                // the room's above it), all of it 256 units down
-                const VF sx0 = __riscv_vfmul_vv_f32m2(cx, iw, vl), sy0 = __riscv_vfmul_vv_f32m2(cy, iw, vl);
-                VF A = vsplat(2.625f * float(Core::width) / 640.0f, vl);
-                if (r.wobbleDeep)
-                    A = __riscv_vfmul_vv_f32m2(A, vclamp(__riscv_vfmul_vf_f32m2(__riscv_vfsub_vf_f32m2(wy, ls.waterY, vl), 1.0f / 256.0f, vl), 0.0f, 1.0f, vl), vl);
-                const VF dx = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sy0, 0.035f, vsplat(ls.time * 3.3f, vl), vl), vl), A, vl);
-                const VF dy = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sx0, 0.030f, vsplat(ls.time * 2.7f, vl), vl), vl), A, vl);
-                vx = __riscv_vfmacc_vv_f32m2(cx, dx, cw, vl);
-                vy = __riscv_vfmacc_vv_f32m2(cy, dy, cw, vl);
-            }
-            put(CV_X, vx);  put(CV_Y, vy);  put(CV_Z, cz);  put(CV_W, cw);
+            put(CV_X, cx);  put(CV_Y, cy);  put(CV_Z, cz);  put(CV_W, cw);
             put(CV_IW, iw);
-            put(CV_SX, __riscv_vfmul_vv_f32m2(vx, iw, vl));
-            put(CV_SY, __riscv_vfmul_vv_f32m2(vy, iw, vl));
+            put(CV_SX, __riscv_vfmul_vv_f32m2(cx, iw, vl));
+            put(CV_SY, __riscv_vfmul_vv_f32m2(cy, iw, vl));
+            // seen from above, what is under water swims: its texture as far as its depth
+            // below the surface says (none at it: no seam at the waterline), 1.5 texels
+            // 256 units down and below
+            if (r.swim)
+                put(CV_WW, __riscv_vfmul_vf_f32m2(vclamp(__riscv_vfmul_vf_f32m2(__riscv_vfsub_vf_f32m2(wy, ls.waterY, vl), 1.0f / 256.0f, vl), 0.0f, 1.0f, vl), 1.5f, vl));
             // the texture coordinates and their warp
             const VF tx = s16(pt), ty = s16(pt + 2), tz = s16(pt + 4), tw = s16(pt + 6);
             put(CV_U, rgba ? __riscv_vfmul_vf_f32m2(tx, tus, vl) : __riscv_vfadd_vf_f32m2(tx, 0.5f, vl));
@@ -1141,6 +1140,7 @@ namespace GAPI {
     void scratch() {
         const int n = plat_workers();
         workersFor(n);
+        grow(swSway, swSwayCap, Core::height + 1);
         if (n == swScratchCount && Core::width == swScratchWidth) return;
         for (int i = 0; i < swScratchCount; i++) {
             delete[] swScratchColor[i];
@@ -1249,6 +1249,14 @@ namespace GAPI {
         plat_doing("preparing", NULL);
         // the caustics for this frame, when anything is under water
         if (frameUnderwater && fxCausticsPixel) ra::make_caustics(swCaustic, Core::params.x * 1.6f);
+        if (frameSway) {
+            const float A = 2.625f * float(Core::width) / 640.0f, t = Core::params.x;
+            for (int y = 0; y < Core::height; y++) {
+                const float v = A * sinf(float(y) * 0.035f + t * 3.3f);
+                swSway[y] = int16(v < 0.0f ? -int(-v + 0.5f) : int(v + 0.5f));
+            }
+        }
+        frameSway = false;
         frameUnderwater = false;
         makeParts();
         plat_parallel(trianglePass, NULL, frameTPartCount);
@@ -1681,8 +1689,9 @@ namespace GAPI {
         r.flatW = fabsf(r.m.e30) + fabsf(r.m.e31) + fabsf(r.m.e32) < 1e-6f * fabsf(r.m.e33);
         setupLighting(r.ls);
         frameUnderwater |= r.ls.uw;
-        r.wobble = fxWobble && (viewUnderwater || fxTest || r.ls.uw) && Core::pass == Core::passCompose && !r.flatW;
-        r.wobbleDeep = !(viewUnderwater || fxTest);
+        r.sway = fxWobble && (viewUnderwater || fxTest) && Core::pass == Core::passCompose && !r.flatW;
+        r.swim = fxWobble && !(viewUnderwater || fxTest) && r.ls.uw && !r.flatW && d.mode == ra::TILE;
+        frameSway |= r.sway;
 
         // the vertices it names (a room's are a run of the level's one mesh)
         int minIndex = 65535, maxIndex = 0;

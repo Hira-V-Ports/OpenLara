@@ -103,11 +103,14 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
   vertex at a time (the GL path's `VERT_CAUSTICS`: a room's own light, a model's ambient,
   x 0.5 + 0.75 |sin|), and **caustics** play over the floors and up-facing surfaces a pixel at
   a time (its `OPT_CAUSTICS`, the pattern made rather than simulated: 128 x 128 bytes a frame,
-  six waves through a bent space, tiling the world every 2048 units; the pixel's place in the
+  six waves through a bent space, tiling the world every 2048 units; the waves' sine a
+  parabola, six instructions; the pixel's place in the
   world perspective-correct; ~1-2 cycles a pixel under water); the view **sways** while the
-  camera is under water, and from above what is under water does, the more the deeper (none
-  at the surface, so no crack where a pool's walls meet the room's above; all of it 256 units
-  down) -- vertices moved in clip space, so clipped edges move with them; the
+  camera is under water -- each row of the picture shifted across by a wave down the screen
+  as the triangles are drawn (a row, not a vertex: everything on it moves alike, so no edge
+  parts; moving vertices opened seams at the T-junctions of the tunnels' walls) -- and from
+  above, what is under water swims (its texture coordinates, the more the deeper: none at the
+  surface, all 256 units down); the
   water's **surface ripples** (its texture coordinates, a pixel at a time). Measured with
   everything as if under water (`water_test`): ~+0.4 ms preparing, ~+0.3 ms drawing.
 - **The blob shadows** and **the inventory over the blurred, grayed game** (the GL path's;

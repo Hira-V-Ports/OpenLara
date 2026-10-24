@@ -57,6 +57,8 @@ constexpr int kVectorMin = 4;             // pixels of a triangle in a band, at 
 int vector_min = kVectorMin;              // (the benchmark's to change)
 constexpr int kStep = 32;                 // pixels a step of the vector pipeline
 constexpr int kList = 512;                // pixels listed before the pipeline runs over them
+constexpr int kXBias = 4096;              // a listed pixel's x (in the triangle's own place: a row
+                                          // shifted under water may put it left of 0), + this
 
 // ceil and floor, inline (the X280 has no instruction for them, and a call costs more)
 inline int ceil_i(float f) { const int i = int(f); return i + (f > float(i)); }
@@ -180,11 +182,11 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		float uf, vf;
 		if (t.flags & F_WARP) { uf = at(t.uw, fx, fy) / at(t.qu, fx, fy); vf = at(t.vw, fx, fy) / at(t.qv, fx, fy); }
 		else { const float w = 1.0f / iw; uf = at(t.uw, fx, fy) * w; vf = at(t.vw, fx, fy) * w; }
-		if ((t.fx & FX_RIPPLE) && t.mode == TILE)
+		if ((t.fx & (FX_RIPPLE | FX_SWIM)) && t.mode == TILE)
 		{
-			const float u0 = uf;
-			uf += 1.5f * sinf(vf * 0.19634954f + t.time * 2.0f);
-			vf += 1.5f * sinf(u0 * 0.19634954f + t.time * 2.6f);
+			const float u0 = uf, amp = (t.fx & FX_SWIM) ? at(t.ww, fx, fy) : 1.5f;
+			uf += amp * sinf(vf * 0.19634954f + t.time * 2.0f);
+			vf += amp * sinf(u0 * 0.19634954f + t.time * 2.6f);
 		}
 		if (t.mode == TILE)
 		{
@@ -396,6 +398,8 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	const bool zdepth = t.flags & F_ZDEPTH;
 	// the water's effects: the caustics (their planes and texture) and the ripple
 	const bool caus = (t.fx & FX_CAUSTICS) && t.caustic && !rgba, ripple = (t.fx & FX_RIPPLE) && tile;
+	const bool swim = (t.fx & FX_SWIM) && tile;
+	const Plane pww = t.ww;
 	const Plane pcx = t.cx, pcz = t.cz, pcw = t.cw;
 	const uint8_t *ctex = t.caustic;
 	const float rt = t.time;
@@ -426,7 +430,7 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 		const vu p = __riscv_vle32_v_u32m2(px + k, vl);
 		vm m = __riscv_vmsltu_vx_u32m2_b16(lane, uint32_t(n - k), vl);  // the lanes of the list
 		const vu xi = __riscv_vand_vx_u32m2(p, 0xFFFF, vl), yr = __riscv_vsrl_vx_u32m2(p, 16, vl);
-		const vf fx = __riscv_vfcvt_f_xu_v_f32m2(xi, vl);
+		const vf fx = __riscv_vfsub_vf_f32m2(__riscv_vfcvt_f_xu_v_f32m2(xi, vl), float(kXBias), vl);
 		const vf fy = __riscv_vfadd_vf_f32m2(__riscv_vfcvt_f_xu_v_f32m2(yr, vl), fband, vl);
 		auto plane = [&](const Plane &q) {
 			return __riscv_vfmacc_vf_f32m2(__riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(q.a, vl), q.bx, fx, vl), q.by, fy, vl);
@@ -449,12 +453,14 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			if (warp) { wu = recip(plane(pqu)); wv = recip(plane(pqv)); }
 			else wu = wv = recip(iw);
 			vf u = __riscv_vfmul_vv_f32m2(uw, wu, vl), v = __riscv_vfmul_vv_f32m2(vw, wv, vl);
-			if (ripple)
+			if (ripple || swim)
 			{
-				// the water's surface: each coordinate moved by a wave along the other,
-				// 1.5 texels, 32 texels long, drifting
-				const vf du = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(v, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.0f, vl), vl), vl), 1.5f, vl);
-				const vf dv = __riscv_vfmul_vf_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(u, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.6f, vl), vl), vl), 1.5f, vl);
+				// the water's surface (1.5 texels), or what is under it seen from above
+				// (as the plane says: none at the surface): each coordinate moved by a
+				// wave along the other, 32 texels long, drifting
+				const vf amp = swim ? plane(pww) : __riscv_vfmv_v_f_f32m2(1.5f, vl);
+				const vf du = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(v, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.0f, vl), vl), vl), amp, vl);
+				const vf dv = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(u, 0.19634954f, __riscv_vfmv_v_f_f32m2(rt * 2.6f, vl), vl), vl), amp, vl);
 				u = __riscv_vfadd_vv_f32m2(u, du, vl);
 				v = __riscv_vfadd_vv_f32m2(v, dv, vl);
 			}
@@ -624,7 +630,7 @@ void draw_tri(uint32_t *scol, float *sdep, int width, int band0, const Tri &t, i
 	if (ya >= yb) return;
 	// each row's span: x at the row's centre on each edge whose rows hold it,
 	// x[i] + (yc - y[i]) * s[i]; the pixels whose centres are in [left, right)
-	int16_t xs[kBandRowsMax], xe[kBandRowsMax];
+	int16_t xs[kBandRowsMax], xe[kBandRowsMax], sh[kBandRowsMax];
 	int total = 0;
 	for (int y = ya; y < yb; ++y)
 	{
@@ -637,17 +643,21 @@ void draw_tri(uint32_t *scol, float *sdep, int width, int band0, const Tri &t, i
 			xl = xi < xl ? xi : xl;
 			xr = xi > xr ? xi : xr;
 		}
+		// the view under water: the row shifted across (the pixels drawn at x + s are the
+		// triangle's at x), then clipped to the scissor where it lands
+		const int s = t.sway ? t.sway[y] : 0;
 		int x0 = 0, x1 = 0;
 		if (xl < xr)
 		{
-			x0 = ceil_i(xl - 0.5f);
-			x1 = ceil_i(xr - 0.5f);
+			x0 = ceil_i(xl - 0.5f) + s;
+			x1 = ceil_i(xr - 0.5f) + s;
 			if (x0 < t.cx0) x0 = t.cx0;
 			if (x1 > t.cx1) x1 = t.cx1;
 			if (x1 < x0) x1 = x0;
 		}
 		xs[y - ya] = int16_t(x0);
 		xe[y - ya] = int16_t(x1);
+		sh[y - ya] = int16_t(s);
 		total += x1 - x0;
 	}
 	if (!total || g_prof == 1) return;
@@ -659,7 +669,7 @@ void draw_tri(uint32_t *scol, float *sdep, int width, int band0, const Tri &t, i
 	{
 		int ym = (ya + yb) / 2;
 		while (ym > ya && xs[ym - ya] >= xe[ym - ya]) --ym;
-		level = mip_level(t, float(xs[ym - ya] + xe[ym - ya]) * 0.5f, float(ym));
+		level = mip_level(t, float(xs[ym - ya] + xe[ym - ya]) * 0.5f - float(sh[ym - ya]), float(ym));
 	}
 	g_hist[total >= 512 ? 10 : 31 - __builtin_clz(uint32_t(total))]++;
 #if defined(__riscv_vector)
@@ -675,6 +685,7 @@ void draw_tri(uint32_t *scol, float *sdep, int width, int band0, const Tri &t, i
 			int x = xs[y - ya];
 			const int x1 = xe[y - ya];
 			const uint32_t row = uint32_t(y - band0) << 16;
+			const int s = sh[y - ya];
 			while (x < x1)
 			{
 				int n = x1 - x;
@@ -687,7 +698,7 @@ void draw_tri(uint32_t *scol, float *sdep, int width, int band0, const Tri &t, i
 				for (int i = 0; i < n;)
 				{
 					const size_t vl = __riscv_vsetvl_e32m2(size_t(n - i));
-					__riscv_vse32_v_u32m2(L.px + L.n + i, __riscv_vadd_vx_u32m2(id, row | uint32_t(x + i), vl), vl);
+					__riscv_vse32_v_u32m2(L.px + L.n + i, __riscv_vadd_vx_u32m2(id, row | uint32_t(x + i - s + kXBias), vl), vl);
 					i += int(vl);
 				}
 				L.n += n;
@@ -703,7 +714,7 @@ void draw_tri(uint32_t *scol, float *sdep, int width, int band0, const Tri &t, i
 	{
 		uint32_t *col = scol + size_t(y - band0) * width;
 		float *dep = sdep + size_t(y - band0) * width;
-		for (int x = xs[y - ya]; x < xe[y - ya]; ++x) pixel(t, col + x, dep + x, x, y, level);
+		for (int x = xs[y - ya]; x < xe[y - ya]; ++x) pixel(t, col + x, dep + x, x - sh[y - ya], y, level);
 	}
 }
 
