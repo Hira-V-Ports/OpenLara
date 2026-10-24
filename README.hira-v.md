@@ -167,7 +167,7 @@ Every one is marked `HIRAV:` in the source.
 From the Launcher, or `hirav-remote launch /sd/apps/OpenLara.app [LEVEL]` (LEVEL: a path
 under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--seconds N` (a
 report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
-(640x480; any shape: 960x540 holds 60 frames a second with room to spare, 928x696 is the
+(960x540, which holds 60 frames a second with room to spare; any shape: 928x696 is the
 largest 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`,
 `caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, and for measuring `threads`,
 `vector`, `bench`, `water_test` (every room and the view as if under water),
