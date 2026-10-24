@@ -212,6 +212,22 @@ void release_all()
     ol_release_all();
 }
 
+// THE PICTURE FITS THE WINDOW: the size the settings ask for, or less where the window
+// has less room (made smaller by the window manager or a drag) -- never drawn past its
+// canvas (it was: the buffers overflowed into each other and past the canvas's end,
+// and the display stalled)
+u32 g_want_w = 960, g_want_h = 540;
+bool g_game_up = false;
+void fit_picture()
+{
+    const u32 w = g_want_w < g_cw ? g_want_w : g_cw, h = g_want_h < g_ch ? g_want_h : g_ch;
+    if (w == g_gw && h == g_gh) return;
+    g_gw = w;
+    g_gh = h;
+    if (g_game_up) ol_resize(int(w), int(h));
+    Line().s("openlara: the picture now ").d(w).s(" x ").d(h).s(" (the window's room)").out();
+}
+
 void resized(const usys::WmEvent &e)
 {
     g_canvas = reinterpret_cast<u8 *>(uintptr_t(e.a));
@@ -219,6 +235,7 @@ void resized(const usys::WmEvent &e)
     g_stride = e.b & ~usys::WM_RESIZE_DONE;
     g_cw = u32(e.x);
     g_ch = u32(e.y);
+    fit_picture();
     layout();
     g_queued = 0;
     g_shown = -1;
@@ -287,6 +304,7 @@ bool open_window()
     g_cw = req.w;
     g_ch = req.h;
     wm_title(g_win, ustr("OpenLara"));
+    fit_picture();
     layout();
     return true;
 }
@@ -845,6 +863,8 @@ int umain(const Args &args)
     char size[16] = "960x540";
     g_config.get("size", size, sizeof size);
     parse_size(size, g_gw, g_gh);
+    g_want_w = g_gw;
+    g_want_h = g_gh;
     Line().s("openlara: data ").s(data).s(", settings and saved games in ").s(save)
           .s(", ").d(g_gw).s(" x ").d(g_gh).out();
 
@@ -867,6 +887,7 @@ int umain(const Args &args)
         close_all();
         return 1;
     }
+    g_game_up = true;
     sound_open();
     const bool watching = thread_spawn(watch_thread, 0, 65536) >= 0;
 

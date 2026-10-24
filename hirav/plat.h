@@ -22,6 +22,8 @@ extern "C" {
 int  ol_init(const char *content, const char *save, int w, int h, const char *level);
 // One step of the game; 1 if there is a new picture to draw.
 int  ol_update(void);
+// The picture is now w x h (the window was made smaller than it, or larger again).
+void ol_resize(int w, int h);
 // The picture into `pixels` (RGBA8888, R in the low byte: the canvas's order),
 // `pitch` pixels from one row to the next.
 void ol_render(uint32_t *pixels, int pitch);   // straight into the window's buffer

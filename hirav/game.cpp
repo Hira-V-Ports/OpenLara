@@ -45,6 +45,15 @@ int ol_init(const char *content, const char *save, int w, int h, const char *lev
 	return 0;
 }
 
+// The picture's size changed (the window's was: the picture fits it)
+void ol_resize(int w, int h)
+{
+	Core::width  = w;
+	Core::height = h;
+	GAPI::resize();
+	GAPI::swLastColor = NULL;             // (the last picture was in the canvas that went)
+}
+
 int ol_update(void) { return Game::update() ? 1 : 0; }
 
 void ol_render(uint32_t *pixels, int pitch)
