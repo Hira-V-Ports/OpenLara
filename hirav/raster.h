@@ -79,6 +79,8 @@ struct Tri {
 	Plane iw;                    // 1/w
 	Plane uw, vw;                // u/w, v/w (texels: TILE in 0..256, RGBA in 0..tw/th); warped: u qu/w, v qv/w
 	Plane qu, qv;                // F_WARP: qu/w, qv/w, the texture's own divisors
+	float u0, u1, v0, v1;        // TILE: the face's texture, its first and last texels' centres: a
+	                             // sample is kept inside it (the page's next texture is not filtered in)
 	Plane l;                     // TILE, FLAT: the light, 0..255, 128 = 1.0 (screen-linear)
 	Plane f;                     // F_FOG: how much of the picture is left, 0..256 (screen-linear)
 	uint32_t fog;                // F_FOG: the fog's colour, RGBA8888

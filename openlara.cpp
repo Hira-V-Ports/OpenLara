@@ -506,8 +506,11 @@ u32 g_src_n = 0;                          // frames in g_src
 u32 g_phase = 0;                          // 16.16 position in g_src
 constexpr u32 kStep = u32((u64(kGameRate) << 16) / kRate);   // 44100/48000 in 16.16
 
+u64 g_mix_us = 0, g_fill_us = 0;          // the game's mixer's time, and the whole fill's (the 5 s report)
+
 void audio_fill()
 {
+    const Clock f0 = clock();
     usys::AudioRing &h = g_abuf->h;
     audio_space(&h, kRing);
     const u32 queued = h.write - __atomic_load_n(&h.read, __ATOMIC_ACQUIRE);
@@ -527,7 +530,9 @@ void audio_fill()
             const u32 kept = g_src_n > keep_from ? g_src_n - keep_from : 0;
             for (u32 i = 0; i < 2 * kept; ++i) g_src[i] = g_src[2 * keep_from + i];
             g_phase -= keep_from << 16;
+            const Clock m0 = clock();
             ol_sound(g_src + 2 * kept, int(kChunk));
+            g_mix_us += us_between(m0, clock());
             g_src_n = kept + kChunk;
         }
         const u32 i = g_phase >> 16, f = g_phase & 0xFFFF;
@@ -540,6 +545,7 @@ void audio_fill()
         --n;
     }
     __atomic_store_n(&h.write, w, __ATOMIC_RELEASE);
+    g_fill_us += us_between(f0, clock());
 }
 
 void audio_thread(u32)
@@ -910,6 +916,9 @@ int umain(const Args &args)
                   .d(u32(g_span_update_us / n)).s(" us, the drawing ").d(u32(g_span_render_us / n))
                   .s(" us (max ").d(g_span_render_max).s("), waits for a buffer ")
                   .d(u32(g_span_wait_us / 1000u)).s(" ms").out();
+            Line().s("openlara: the sound: ").d(u32(g_fill_us * 1000000u / span)).s(" us a second (the game's mixer ")
+                  .d(u32(g_mix_us * 1000000u / span)).s(")").out();
+            g_fill_us = g_mix_us = 0;
             g_span_pictures = 0;
             g_span_update_us = g_span_render_us = g_span_wait_us = 0;
             g_span_render_max = 0;

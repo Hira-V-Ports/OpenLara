@@ -555,6 +555,9 @@ namespace GAPI {
             plane(t.vw, sx, sy, a.v * iw[0], b.v * iw[1], c.v * iw[2], inv);
         }
         plane(t.l, sx, sy, a.l, b.l, c.l, inv);
+        // the face's own texture in the page (its corners' texel centres)
+        t.u0 = min(a.u, min(b.u, c.u));  t.u1 = max(a.u, max(b.u, c.u));
+        t.v0 = min(a.v, min(b.v, c.v));  t.v1 = max(a.v, max(b.v, c.v));
         // a coloured fog, mixed per pixel: only where it shows
         const LightSetup &ls = r.ls;
         if (d.mode != ra::RGBA && ls.fogDensity > 0.0f && !ls.fogBlack && min(a.f, min(b.f, c.f)) < 0.995f) {

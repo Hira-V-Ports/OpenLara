@@ -175,6 +175,16 @@ void pixel(const Tri &t, uint32_t *col, float *dep, int x, int y, int level)
 		float uf, vf;
 		if (t.flags & F_WARP) { uf = at(t.uw, fx, fy) / at(t.qu, fx, fy); vf = at(t.vw, fx, fy) / at(t.qv, fx, fy); }
 		else { const float w = 1.0f / iw; uf = at(t.uw, fx, fy) * w; vf = at(t.vw, fx, fy) * w; }
+		if (t.mode == TILE)
+		{
+			// kept inside the face's texture (run_rvv())
+			const float inset = 0.5f * float((1 << level) - 1);
+			float ulo = t.u0 + inset, uhi = t.u1 - inset, vlo = t.v0 + inset, vhi = t.v1 - inset;
+			if (ulo > uhi) ulo = uhi = 0.5f * (t.u0 + t.u1);
+			if (vlo > vhi) vlo = vhi = 0.5f * (t.v0 + t.v1);
+			uf = uf < ulo ? ulo : uf > uhi ? uhi : uf;
+			vf = vf < vlo ? vlo : vf > vhi ? vhi : vf;
+		}
 		// in fixed point, 7 bits of fraction; for filtering, from the texel centres
 		const float k = 128.0f / float(1 << level), h = g_filter ? 64.0f : 0.0f;
 		const int iu = floor_i(uf * k - h), iv = floor_i(vf * k - h);
@@ -372,6 +382,12 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 	const size_t sh3 = size_t(11 - level);
 	const float kf = 128.0f / float(1 << level);
 	const float half = filter ? 64.0f : 0.0f;
+	// a tile's sample kept inside the face's texture: its texels' centres at this
+	// level, (2^level - 1) / 2 texels of level 0 inside the first and last's
+	const float inset = 0.5f * float((1 << level) - 1);
+	float ulo = t.u0 + inset, uhi = t.u1 - inset, vlo = t.v0 + inset, vhi = t.v1 - inset;
+	if (ulo > uhi) ulo = uhi = 0.5f * (t.u0 + t.u1);
+	if (vlo > vhi) vlo = vhi = 0.5f * (t.v0 + t.v1);
 	const uint32_t *px = L.px;
 	uint32_t *colp = L.col;
 	float *depp = L.dep;
@@ -403,7 +419,12 @@ void run_rvv(const Tri &t, int band0, List &L, int n, int level)
 			vf wu, wv;
 			if (warp) { wu = recip(plane(pqu)); wv = recip(plane(pqv)); }
 			else wu = wv = recip(iw);
-			const vf u = __riscv_vfmul_vv_f32m2(uw, wu, vl), v = __riscv_vfmul_vv_f32m2(vw, wv, vl);
+			vf u = __riscv_vfmul_vv_f32m2(uw, wu, vl), v = __riscv_vfmul_vv_f32m2(vw, wv, vl);
+			if (tile)
+			{
+				u = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(u, ulo, vl), uhi, vl);
+				v = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(v, vlo, vl), vhi, vl);
+			}
 			// the texel (its top-left one, filtered) and the fractions toward the next
 			const vi iu = __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmsub_vf_f32m2(u, kf, __riscv_vfmv_v_f_f32m2(half, vl), vl), __RISCV_FRM_RDN, vl);
 			const vi iv = __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmsub_vf_f32m2(v, kf, __riscv_vfmv_v_f_f32m2(half, vl), vl), __RISCV_FRM_RDN, vl);
@@ -845,6 +866,7 @@ void bench(void (*log)(const char *))
 	t.iw = Plane{0.01f, 1e-6f, 0.0f};
 	t.uw = Plane{0.0f, 0.0071f, 0.0f}; t.vw = Plane{0.0f, 0.0013f, 0.0f};
 	t.l  = Plane{40.0f, 0.3f, 0.0f};
+	t.u0 = t.v0 = -1e9f;  t.u1 = t.v1 = 1e9f;
 	char line[160];
 	static const int lens[] = {480, 64, 24, 8, 4, 2, 1};
 	const bool vector = g_vector;
