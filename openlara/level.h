@@ -2326,7 +2326,13 @@ struct Level : IGame {
         // underwater ambient sound volume control
             if (camera->isUnderwater()) {
                 if (!sndWater && !level.isCutsceneLevel()) {
+                #ifdef _OS_HIRAV
+                    // HIRAV: the underwater ambience as an effect (unpanned, looped), not on the music
+                    // path: muffled by the underwater low-pass with the rest of the sound
+                    sndWater = playSound(TR::SND_UNDERWATER, vec3(0.0f), Sound::LOOP);
+                #else
                     sndWater = playSound(TR::SND_UNDERWATER, vec3(0.0f), Sound::LOOP | Sound::MUSIC);
+                #endif
                     if (sndWater)
                         sndWater->volume = sndWater->volumeTarget = 0.0f;
                 }
