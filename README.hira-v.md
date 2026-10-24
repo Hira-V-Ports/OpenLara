@@ -95,9 +95,9 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
   an entity's ambient and four lights, a room's own light and three, a sprite's toward the
   eye, the fog; a channel of the texture times it (a saturating multiply a byte: no lit
   palettes, no banding); a water room's colours tinted; a coloured fog mixed per pixel.
-  Then a curve (`gamma`, 35% by default): brightness b made b (1 + k (b - 1)), the dim
-  dimmer and the bright brighter -- deeper shadows, more contrast -- a vertex at a time, so
-  free; the unlit (the interface, menus, videos) keep theirs.
+  Then a curve (`gamma`, 50% by default): brightness b made b (1 + k (b - 1)) below 1 --
+  the dim dimmer, deeper shadows -- and as it was from 1 up (the brightly lit not blown
+  out); a vertex at a time, so free; the unlit (the interface, menus, videos) keep theirs.
 - **Bilinear filtering** (`filter`, on by default) a byte at a time: four 7-bit weights,
   widening multiply-adds. A tile's alpha is filtered and tested (half and more drawn), so a
   leaf's or a grate's edge is sharp however close; but a room's blended face lying flat --
