@@ -758,7 +758,7 @@ namespace GAPI {
                 // more the deeper (none at the surface: no crack where a pool's walls meet
                 // the room's above it), all of it 256 units down
                 const VF sx0 = __riscv_vfmul_vv_f32m2(cx, iw, vl), sy0 = __riscv_vfmul_vv_f32m2(cy, iw, vl);
-                VF A = vsplat(3.5f * float(Core::width) / 640.0f, vl);
+                VF A = vsplat(2.625f * float(Core::width) / 640.0f, vl);
                 if (r.wobbleDeep)
                     A = __riscv_vfmul_vv_f32m2(A, vclamp(__riscv_vfmul_vf_f32m2(__riscv_vfsub_vf_f32m2(wy, ls.waterY, vl), 1.0f / 256.0f, vl), 0.0f, 1.0f, vl), vl);
                 const VF dx = __riscv_vfmul_vv_f32m2(hv::vsin(__riscv_vfmadd_vf_f32m2(sy0, 0.035f, vsplat(ls.time * 3.3f, vl), vl), vl), A, vl);
