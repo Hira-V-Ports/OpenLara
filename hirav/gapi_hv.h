@@ -69,6 +69,12 @@ namespace GAPI {
     // sixth of a second; the faces are drawn with that next frame mixed in by how far to
     // it the clock is (mesh.h and level.h, HIRAV, hand over the frames and the phase)
     int fxFade = 1;
+
+    // THE LIGHT'S CURVE (`gamma`, a percentage k): a vertex's brightness b (1: the texture
+    // as it is) made b (1 + k (b - 1)) -- between b and b^2: the dim dimmer, the bright
+    // brighter, 1 as it was; deeper shadows, more contrast in the light. The unlit (the
+    // interface, the menus, the videos) as they are.
+    float lightGamma = 0.35f;
     float animPhase = 0.0f;
     const ::Vertex *animNextVB = NULL;    // the next draw's next frames (a dynamic mesh's), or none
     inline void animNext(const ::Vertex *v) { animNextVB = fxFade ? v : NULL; }
@@ -379,6 +385,7 @@ namespace GAPI {
                 L = 1.0f;
         }
         float b = dif * L;
+        b *= 1.0f + lightGamma * (b - 1.0f);
         f = 1.0f;
         if (ls.fogDensity > 0.0f) {
             f = fastExp(-(ls.view - p).length() * ls.fogDensity);
@@ -894,6 +901,7 @@ namespace GAPI {
                             L = vsplat(1.0f, vl);
                     }
                     VF b = __riscv_vfmul_vv_f32m2(dif, L, vl);
+                    b = __riscv_vfmul_vv_f32m2(b, __riscv_vfmadd_vf_f32m2(__riscv_vfsub_vf_f32m2(b, 1.0f, vl), lightGamma, vsplat(1.0f, vl), vl), vl);
                     if (ls.fogDensity > 0.0f) {
                         const VF ex = __riscv_vfrsub_vf_f32m2(px, ls.view.x, vl), ey = __riscv_vfrsub_vf_f32m2(py, ls.view.y, vl);
                         const VF ez = __riscv_vfrsub_vf_f32m2(pz, ls.view.z, vl);
@@ -1541,6 +1549,7 @@ namespace GAPI {
         fxRipple         = plat_setting("ripple", 1);
         fxTest           = plat_setting("water_test", 0);
         fxFade           = plat_setting("anim_fade", 1);
+        lightGamma       = float(plat_setting("gamma", 35)) * 0.01f;
         LOG("Renderer : %s\n", "Hira-V (perspective-correct, depth, RVV, prepared and drawn over the harts)");
         support.texNPOT = true;
     }

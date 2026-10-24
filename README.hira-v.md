@@ -95,6 +95,9 @@ interface as a GPU would implement it, and `hirav/raster.cpp` the rasterizer und
   an entity's ambient and four lights, a room's own light and three, a sprite's toward the
   eye, the fog; a channel of the texture times it (a saturating multiply a byte: no lit
   palettes, no banding); a water room's colours tinted; a coloured fog mixed per pixel.
+  Then a curve (`gamma`, 35% by default): brightness b made b (1 + k (b - 1)), the dim
+  dimmer and the bright brighter -- deeper shadows, more contrast -- a vertex at a time, so
+  free; the unlit (the interface, menus, videos) keep theirs.
 - **Bilinear filtering** (`filter`, on by default) a byte at a time: four 7-bit weights,
   widening multiply-adds. A tile's alpha is filtered and tested (half and more drawn), so a
   leaf's or a grate's edge is sharp however close; but a room's blended face lying flat --
@@ -168,7 +171,7 @@ From the Launcher, or `hirav-remote launch /sd/apps/OpenLara.app [LEVEL]` (LEVEL
 under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--seconds N` (a
 report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
 (960x540, which holds 60 frames a second with room to spare; any shape: 928x696 is the
-largest 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`,
+largest 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`, `gamma`,
 `caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, and for measuring `threads`,
 `vector`, `bench`, `water_test` (every room and the view as if under water),
 `replay = N` (frame N redrawn on one thread, whole and in parts: the game stops for it) and
