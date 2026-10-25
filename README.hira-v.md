@@ -53,7 +53,10 @@ instructions and its gathers -- whether it has 32 elements or one -- and a scala
 after vector stores waits for them to be done. So: full steps, few instructions, no
 scatters, nothing read by the scalar core inside a vector loop. (A strided load or store is
 priced as a gather or a scatter; cache misses in the vector unit are taken one at a time,
-so working sets are kept small and reused.)
+so working sets are kept small and reused.) The scatter's 6.8 was measured by a loop that ran
+past its buffer, over three times the lines; with that fixed (2026-10-25) a scatter into a
+cached 16 KB costs ~2.0 cycles an element, like a gather, and the figure above is the cost
+once its lines are spread wider than the cache keeps.
 
 ## The renderer
 
