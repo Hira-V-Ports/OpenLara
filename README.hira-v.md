@@ -48,15 +48,13 @@ lights a draw), with our back end in place of upstream's software renderer.
 What the design follows (the `bench` setting prints it): the X280's vector datapath is 256
 bits, so an instruction on an m2 group of e32 (32 lanes at VLEN 512) takes 4 cycles,
 chained to the one before it at no more cost; a gather costs 2.2 cycles an element, a
-scatter 6.8, a load or store of 32 in a row 6 or 7 in all. A step of a pipeline costs its
+scatter into a cached 16 KB ~2.0 (6.8 once its lines are spread wider than the cache keeps),
+a load or store of 32 in a row 6 or 7 in all. A step of a pipeline costs its
 instructions and its gathers -- whether it has 32 elements or one -- and a scalar load
 after vector stores waits for them to be done. So: full steps, few instructions, no
 scatters, nothing read by the scalar core inside a vector loop. (A strided load or store is
 priced as a gather or a scatter; cache misses in the vector unit are taken one at a time,
-so working sets are kept small and reused.) The scatter's 6.8 was measured by a loop that ran
-past its buffer, over three times the lines; with that fixed (2026-10-25) a scatter into a
-cached 16 KB costs ~2.0 cycles an element, like a gather, and the figure above is the cost
-once its lines are spread wider than the cache keeps.
+so working sets are kept small and reused.)
 
 ## The renderer
 
@@ -134,14 +132,12 @@ the water's soft surface), the tiles as the library's textures, and the inventor
   the FFP had neither): `level.h` and `inventory.h`, marked `HIRAV:`. The background is made
   as the inventory opens, every step on all the threads (~4.4 ms).
 
-Measured on the Blackhole at 640 x 480, filtered and mip-mapped (the console has it every
-5 s): Level 2 (Vilcabamba), a frame ~6 ms -- recorded ~0.5 ms (the game's thread),
-prepared ~1.05 ms, drawn ~4.4 ms on three harts. At 960 x 540 (the default), the first 300
-frames from the level's start, before and after the move to `sw3dr.lib` (2026-10-24): drawn
-7.5 / 7.4 ms, prepared 2.1 / 2.1-2.3 ms, recorded 0.70 / 0.83 ms (the draws go through the
-library's interface: ~0.5 us each more); frame 200 redrawn on one thread 19.5 / 19.3 ms,
-prepared on one 2.17 / 2.23 ms. A filtered tile pixel ~23 cycles on a long
-row (`bench`); a frame redrawn on one thread, whole and in parts (`replay = N`).
+Measured on the Blackhole (2026-10-24, through `sw3dr.lib`), Level 2 (Vilcabamba) at 960 x 540
+(the default), filtered and mip-mapped, the first 300 frames from the level's start: drawn
+~7.4 ms on three harts, prepared 2.1-2.3 ms, recorded ~0.83 ms (the game's thread); frame 200
+redrawn on one thread 19.3 ms, prepared on one 2.23 ms. A filtered tile pixel ~23 cycles on a
+long row (`bench`); a frame redrawn on one thread, whole and in parts (`replay = N`). The
+console has the frame's costs every 5 s. Earlier figures are under History.
 
 ## The sound
 
@@ -213,3 +209,18 @@ clipped, and the time recording, preparing and drawing.
 
 The keys are the game's own (arrows, Ctrl action, Alt jump, Shift walk, Space draw weapons,
 Esc the inventory); its menus remap them. F12 is the Picture window's.
+
+## History
+
+**Before `sw3dr.lib`** (the renderer was this port's own, in `hirav/gapi_hv.h`). At 640 x 480,
+filtered and mip-mapped: Level 2, a frame ~6 ms -- recorded ~0.5 ms (the game's thread),
+prepared ~1.05 ms, drawn ~4.4 ms on three harts. At 960 x 540, the first 300 frames from the
+level's start, before and after the move to `sw3dr.lib` (2026-10-24): drawn 7.5 / 7.4 ms,
+prepared 2.1 / 2.1-2.3 ms, recorded 0.70 / 0.83 ms (the draws go through the library's
+interface: ~0.5 us each more); frame 200 redrawn on one thread 19.5 / 19.3 ms, prepared on one
+2.17 / 2.23 ms.
+
+**The scatter's cost (2026-10-25).** The first figure, 6.8 cycles an element, was measured by
+a loop that ran past its buffer, over three times the lines; with that fixed a scatter into a
+cached 16 KB costs ~2.0 cycles an element, like a gather, and 6.8 is the cost once its lines
+are spread wider than the cache keeps.
