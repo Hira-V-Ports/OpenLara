@@ -853,9 +853,8 @@ bool find_data(char *dir)
     };
     if (g_config.each("data", [&](const char *d, u32) { look(d); }) == 0)
     {
+        look("/net/data/assets/TR1_GOLD/");
         look("/sd/data/assets/TR1_GOLD/");
-        look("/sd/openlara/");
-        look("/net/openlara/");
     }
     return found;
 }
