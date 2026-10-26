@@ -2,8 +2,14 @@
 
 [OpenLara](https://github.com/XProger/OpenLara) (Timur Gagiev and contributors, BSD 2-Clause:
 [openlara/LICENSE](openlara/LICENSE)) is Tomb Raider (1996) on an engine of its own. This
-folder is its Hira-V port, `OpenLara.app`: the Blackhole's alone for now
-(`X280_ONLY_DYN` in `software/Makefile`).
+folder is its Hira-V port, `OpenLara.app`: built for the Blackhole alone for now
+(`X280_ONLY_DYN` in `software/Makefile`). How it was done and what it taught:
+[docs/OpenLara_Porting.md](../../../docs/OpenLara_Porting.md).
+
+**Status (2026-10-26).** Tested working on the Blackhole (2026-10-26). Built and tested for
+the Blackhole alone (`X280_ONLY_DYN`); its renderer,
+`sw3dr.lib` (0.1.1), is built for both and tested working on both through 3D Demo. Every figure
+below is the Blackhole's.
 
 | | |
 |---|---|
@@ -18,7 +24,7 @@ Core Design's, not free to give away, and never in this repository: Tomb Raider'
 folder (`TITLE.PHD`, `GYM.PHD`, `LEVEL1.PHD` ... `LEVEL10C.PHD`, the cutscenes, the `.PCX`
 pictures) from the CD and, for the music, the CD's audio tracks 2 to 10 as Ogg Vorbis in
 `audio/1/002.ogg` ... `010.ogg`, both under a `data` folder of the settings,
-`/sd/data/assets/TR1_GOLD/` by default (`software/disk/data/assets` is a link to the
+`/net/data/assets/TR1_GOLD/` then `/sd/data/assets/TR1_GOLD/` by default (`software/disk/data/assets` is a link to the
 assets kept outside the repository; `make disk` stages through it). The CD's FMVs
 (`FMV/*.RPL`, the intro and the cutscenes) go beside them in `FMV/`.
 
@@ -190,7 +196,7 @@ Every one is marked `HIRAV:` in the source.
   muffled (the low-pass: effects, ambience and music alike), reverberation on or off, started
   without a click.
 - `level.h` also: Lara under water counts as the listener under water (the camera may be above).
-- `video.h`: the frame copied by the vector unit.
+- `video.h`: the frame copied by `sw3dr::copy` (the vector unit's on the Blackhole).
 
 ## Running it
 
@@ -224,3 +230,7 @@ interface: ~0.5 us each more); frame 200 redrawn on one thread 19.5 / 19.3 ms, p
 a loop that ran past its buffer, over three times the lines; with that fixed a scatter into a
 cached 16 KB costs ~2.0 cycles an element, like a gather, and 6.8 is the cost once its lines
 are spread wider than the cache keeps.
+
+**sw3dr.lib's Tang pass (2026-10-25)** left this game's drawing as it was (`06f95cfa`, before /
+after): Level 2 drawn on three harts 10.4 / 10.4 ms; frame 900 replayed on one thread 19.3 /
+19.1 ms, its bands 504 / 377 us (the 64-bit fills).

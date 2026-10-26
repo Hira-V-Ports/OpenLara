@@ -26,7 +26,7 @@
 //
 // THE SETTINGS, /sd/config/OpenLara/app.cfg over app.base.cfg (ucfg):
 //
-//   data = /sd/data/assets/TR1_GOLD/   where DATA/ is; one line a folder, in order
+//   data = /net/data/assets/TR1_GOLD/   where DATA/ is; one line a folder, in order
 //   size = 960x540                the picture the game draws
 //   scale = auto                  the picture 1 to 4 times as big (auto: as big
 //                                 as fits, up to 3); --1x .. --4x win over it
@@ -35,11 +35,11 @@
 //   bench = off                   and the span benchmark at start: for measuring
 //
 // THE PICTURE is the canvas's own RGBA8888, drawn straight into a free one of the
-// window's three buffers (hirav/raster.cpp writes each band there once, from
+// window's three buffers (sw3dr.lib writes each band there once, from
 // cache); bigger is the window manager's magnify (WM_MAGNIFY -- the GPU draws each
 // pixel N x N).
 //
-// THE DRAWING is the rasterizer's (hirav/raster.cpp), in bands of rows: this
+// THE DRAWING is sw3dr.lib's (docs/sw3dr.md), in bands of rows: this
 // thread and two more take bands until none is left (plat_parallel), so a frame
 // is drawn on three harts at once.
 //
