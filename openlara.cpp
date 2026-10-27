@@ -37,7 +37,7 @@
 //   bench = off                   and the span benchmark at start: for measuring
 //
 // THE PICTURE is a canvas view's own RGBA8888, the size the game draws, drawn straight into a free
-// one of its three buffers (sw3dr.lib writes each band there once, from cache); the window
+// one of its four buffers (sw3dr.lib writes each band there once, from cache); the window
 // manager draws it at the window's size (apps/common/picture.hpp: any drag, the window shrunk
 // round the picture on release; Ctrl+F11 / Ctrl+F12 the next whole size: RENDER's magnify --
 // a big window for little drawing -- or minify, smoothed).
@@ -52,6 +52,7 @@
 #include "libu.hpp"
 #include "ucfg.hpp"
 #include "picture.hpp"
+#include "pacer.hpp"
 #include "umutex.hpp"
 #include "ui/fit.hpp"
 #include "ui/state.hpp"                 // the Picture window's place, kept in state.cfg
@@ -72,7 +73,7 @@ namespace {
 
 using i16 = int16_t;
 
-constexpr u32 kBuffers = 3;
+constexpr u32 kBuffers = pacer::Frames::kBuffers;
 constexpr u32 kRing = 4096;               // frames (left/right pairs): 5 display frames
 constexpr u32 kAhead = 3;                 // display frames of sound kept in the ring
 constexpr u32 kPath = 256;
@@ -90,17 +91,15 @@ u32  g_stride = 0;                        // bytes
 u32  g_cw = 0, g_ch = 0;
 usys::uaddr_t g_canvas_id = 0;            // the canvas view's texture: what a present names
 picture::Window g_pic;                    // the window: the picture's view and its size
-i32  g_shown = -1;
-u32  g_queue[kBuffers] = {};
-u32  g_queued = 0;
+pacer::Frames g_frames;                   // its buffers and the pace (apps/common/pacer.hpp)
 const Args *g_args = nullptr;
 u32  g_gw = 960, g_gh = 540;              // the game's picture
 u32  g_ox = 0, g_oy = 0;                  // where it is in the client
 ucfg::Cfg g_config;
 ucfg::State *g_state = nullptr;
 
-// Measured: a picture's game step, its drawing, the waits for a buffer.
-u32 g_presents = 0, g_waits = 0;
+// Measured: a picture's game step, its drawing, the waits for the display.
+u32 g_presents = 0;
 u64 g_update_us = 0, g_render_us = 0, g_wait_us = 0;
 u32 g_span_pictures = 0;
 u64 g_span_update_us = 0, g_span_render_us = 0, g_span_wait_us = 0;
@@ -115,31 +114,6 @@ u32 seconds_since(const Clock &t)
 {
     const Clock now = clock();
     return t.per_us ? u32((now.ticks - t.ticks) / t.per_us / 1000000u) : 0u;
-}
-
-bool busy(u32 b)
-{
-    if (i32(b) == g_shown) return true;
-    for (u32 i = 0; i < g_queued; ++i) if (g_queue[i] == b) return true;
-    return false;
-}
-
-u32 free_buffer()
-{
-    if (g_queued >= kBuffers - 1) return kBuffers;
-    u32 b = 0;
-    while (b < kBuffers && busy(b)) ++b;
-    return b;
-}
-
-void on_shown(u32 b)
-{
-    u32 k = 0;
-    while (k < g_queued && g_queue[k] != b) ++k;
-    if (k == g_queued) return;
-    for (u32 j = k + 1; j < g_queued; ++j) g_queue[j - k - 1] = g_queue[j];
-    g_queued -= k + 1;
-    g_shown = i32(b);
 }
 
 void layout()
@@ -420,7 +394,8 @@ void game_event(const usys::WmEvent &e)
     switch (e.type)
     {
     case usys::WM_EV_KEY: key(e); break;
-    case usys::WM_EV_SHOWN: on_shown(u32(e.x)); break;
+    case usys::WM_EV_SHOWN: g_frames.on_shown(u32(e.x)); break;
+    case usys::WM_EV_FRAME: g_frames.on_frame(u32(e.x), e.b); break;
     case usys::WM_EV_RESIZED: g_pic.resized(e); break;
     case usys::WM_EV_CLOSE:
         close_all();
@@ -460,8 +435,7 @@ bool make_canvas()
     g_stride = cq.stride;
     g_cw = g_gw;
     g_ch = g_gh;
-    g_queued = 0;
-    g_shown = -1;
+    g_frames.reset();
     return true;
 }
 
@@ -469,6 +443,7 @@ bool open_window()
 {
     usys::WmCreate req{};
     req.bg = 0xFF000000u;                                           // the filler round the picture while it is resized
+    req.flags = usys::WM_FRAME_EVENTS;                              // the pace's (pacer.hpp)
     g_pic.game = true;                                              // a drag asks for another size to draw
     if (!g_pic.open(req, g_gw, g_gh, *g_state, *g_args, "openlara")) return false;
     g_win = g_pic.win;
@@ -479,34 +454,30 @@ bool open_window()
     return true;
 }
 
-// A buffer of the window's free to draw into (waiting for one if all three are
-// shown or queued), or kBuffers if the window has gone. The game draws straight
-// into it (ol_render): there is no copy.
+// A buffer of the window's free to draw into (there always is one: pacer.hpp), or
+// kBuffers if the window has gone. The game draws straight into it (ol_render):
+// there is no copy.
 u32 acquire()
 {
     events(false);
-    u32 b;
-    const Clock w0 = clock();
-    while ((b = free_buffer()) == kBuffers)
-    {
-        ++g_waits;
-        events(true);
-        if (g_win < 0) return kBuffers;
-    }
-    const u32 wait = us_between(w0, clock());
-    g_wait_us += wait;
-    g_span_wait_us += wait;
-    return b;
+    if (g_win < 0) return kBuffers;
+    return g_frames.free_buffer();
 }
 
 // Where the game's picture goes in buffer b, and its rows' distance in pixels
 u32 *picture_in(u32 b) { return reinterpret_cast<u32 *>(g_canvas + b * g_stride * g_ch + g_oy * g_stride + g_ox * 4); }
 
+// Buffer b presented, then the pace (pacer.hpp): the next picture begun as late as it can be
+// and be ready for its take
 void present(u32 b)
 {
-    if (wm_present(g_win, b, g_canvas_id) == 0)
-        g_queue[g_queued++] = b;
+    events(false);                                                  // the latest take (WM_EV_FRAME) before the pace's sum
+    g_frames.present(g_win, b, g_canvas_id);
     ++g_presents;
+    const u64 waited = g_frames.wait_us;
+    g_frames.pace();
+    g_wait_us += g_frames.wait_us - waited;
+    g_span_wait_us += g_frames.wait_us - waited;
 }
 
 void close_all()
@@ -529,7 +500,8 @@ void close_all()
     if (g_presents)
         Line().s("openlara: ").d(g_presents).s(" pictures: the game ").d(u32(g_update_us / g_presents))
               .s(" us each, the drawing ").d(u32(g_render_us / g_presents)).s(" us, ")
-              .d(g_waits).s(" waits for a buffer").out();
+              .d(g_frames.waits).s(" waits for the display, ").d(g_frames.replaced).s(" replaced unseen, ")
+              .d(g_frames.late_count).s(" late").out();
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,7 +1109,7 @@ int umain(const Args &args)
             const u32 n = g_span_pictures;
             Line().s("openlara: ").d(n).s(" pictures in ").d(span / 1000u).s(" ms: the game ")
                   .d(u32(g_span_update_us / n)).s(" us, the drawing ").d(u32(g_span_render_us / n))
-                  .s(" us (max ").d(g_span_render_max).s("), waits for a buffer ")
+                  .s(" us (max ").d(g_span_render_max).s("), waits for the display ")
                   .d(u32(g_span_wait_us / 1000u)).s(" ms").out();
             Line().s("openlara: the sound: ").d(u32(g_fill_us * 1000000u / span)).s(" us a second (the game's mixer ")
                   .d(u32(g_mix_us * 1000000u / span)).s(")").out();
