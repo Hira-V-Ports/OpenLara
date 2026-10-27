@@ -9,8 +9,11 @@
 //
 //   --frames N        the report, "openlara: done", and out, after N pictures
 //   --seconds N       ...or after N seconds
-//   --1x .. --4x      the picture 1 to 4 times as big (the window manager's
-//                     magnify), over the scale setting -- magnify.hpp
+//   --res=WxH         the size the game draws (over the size setting; kept in
+//                     state.cfg)
+//   --size=WxH, --size=I:O, --size=auto
+//                     the window's size to open at, instead of the last one --
+//                     apps/common/picture.hpp (Ctrl+F11 / Ctrl+F12 step it)
 //
 // THE GAME is OpenLara (OpenLara/openlara/: upstream's engine, the parts a
 // software-rendered build uses; OpenLara/README.hira-v.md), all of it one unit
@@ -27,17 +30,17 @@
 // THE SETTINGS, /sd/config/OpenLara/app.cfg over app.base.cfg (ucfg):
 //
 //   data = /net/data/assets/TR1_GOLD/   where DATA/ is; one line a folder, in order
-//   size = 960x540                the picture the game draws
-//   scale = auto                  the picture 1 to 4 times as big (auto: as big
-//                                 as fits, up to 3); --1x .. --4x win over it
+//   size = 960x540                the picture the game draws, at first (--res and the
+//                                 last one, state.cfg's res, win over it)
 //   filter = on                   textures filtered (bilinear), as the GL path's
 //   threads = 3, vector = on      the drawing's threads (1..3) and its vector unit,
 //   bench = off                   and the span benchmark at start: for measuring
 //
-// THE PICTURE is the canvas's own RGBA8888, drawn straight into a free one of the
-// window's three buffers (sw3dr.lib writes each band there once, from
-// cache); bigger is the window manager's magnify (its render size, magnify.hpp -- the GPU draws each
-// pixel N x N).
+// THE PICTURE is a canvas view's own RGBA8888, the size the game draws, drawn straight into a free
+// one of its three buffers (sw3dr.lib writes each band there once, from cache); the window
+// manager draws it at the window's size (apps/common/picture.hpp: any drag, the window shrunk
+// round the picture on release; Ctrl+F11 / Ctrl+F12 the next whole size: RENDER's magnify --
+// a big window for little drawing -- or minify, smoothed).
 //
 // THE DRAWING is sw3dr.lib's (docs/sw3dr.md), in bands of rows: this
 // thread and two more take bands until none is left (plat_parallel), so a frame
@@ -48,7 +51,7 @@
 // machine's 48 kHz (linear, a phase carried from one block to the next).
 #include "libu.hpp"
 #include "ucfg.hpp"
-#include "magnify.hpp"
+#include "picture.hpp"
 #include "umutex.hpp"
 #include "ui/fit.hpp"
 #include "ui/state.hpp"                 // the Picture window's place, kept in state.cfg
@@ -85,11 +88,11 @@ i32  g_win = -1;
 u8*  g_canvas = nullptr;
 u32  g_stride = 0;                        // bytes
 u32  g_cw = 0, g_ch = 0;
-u32  g_canvas_id = 0;
+usys::uaddr_t g_canvas_id = 0;            // the canvas view's texture: what a present names
+picture::Window g_pic;                    // the window: the picture's view and its size
 i32  g_shown = -1;
 u32  g_queue[kBuffers] = {};
 u32  g_queued = 0;
-u32  g_scale = 1;
 const Args *g_args = nullptr;
 u32  g_gw = 960, g_gh = 540;              // the game's picture
 u32  g_ox = 0, g_oy = 0;                  // where it is in the client
@@ -141,8 +144,7 @@ void on_shown(u32 b)
 
 void layout()
 {
-    g_ox = g_cw > g_gw ? (g_cw - g_gw) / 2 : 0;
-    g_oy = g_ch > g_gh ? (g_ch - g_gh) / 2 : 0;
+    g_ox = g_oy = 0;                              // the canvas is the game's picture's size
     for (u32 b = 0; b < kBuffers; ++b) memset(g_canvas + b * g_stride * g_ch, 0, g_stride * g_ch);
 }
 
@@ -365,6 +367,7 @@ void picture_toggle()
 
 void key(const usys::WmEvent &e)
 {
+    if (g_pic.key(e)) return;                     // Ctrl+F11 / Ctrl+F12: the next whole size (picture.hpp)
     const bool down = e.y & usys::KEY_PRESSED;
     if (e.y & usys::KEY_REPEAT) return;          // the game sees a key held, not its repeats
     const u32 code = usys::key_usage(e.a);
@@ -389,44 +392,26 @@ void release_all()
     ol_release_all();
 }
 
-// THE PICTURE FITS THE WINDOW: the size the settings ask for, or less where the window
-// has less room (made smaller by the window manager or a drag) -- never drawn past its
-// canvas (it was: the buffers overflowed into each other and past the canvas's end,
-// and the display stalled)
-u32 g_want_w = 960, g_want_h = 540;
 bool g_game_up = false;
-void fit_picture()
-{
-    const u32 w = g_want_w < g_cw ? g_want_w : g_cw, h = g_want_h < g_ch ? g_want_h : g_ch;
-    if (w == g_gw && h == g_gh) return;
-    g_gw = w;
-    g_gh = h;
-    if (g_game_up) ol_resize(int(w), int(h));
-    Line().s("openlara: the picture now ").d(w).s(" x ").d(h).s(" (the window's room)").out();
-}
+bool make_canvas();
 
-// A resize: a new texture for the window's room, drawn g_scale times as big (wm_canvas) -- the
-// game draws at its size from the next picture; the old one is shown until then.
-void resized(const usys::WmEvent &e)
+// A drag's size (picture.hpp: the client area over the scale, the window kept at its scale),
+// between pictures: the game draws at it from now (160 x 120 to 1280 x 960), shown at the same
+// scale.
+void apply_wanted()
 {
-    const u32 cw = u32(e.x) / g_scale, ch = u32(e.y) / g_scale;
-    if (!cw || !ch || (cw == g_cw && ch == g_ch)) return;
-    usys::WmCanvas c{};
-    c.w = cw;
-    c.h = ch;
-    c.render_w = cw * g_scale;
-    c.render_h = ch * g_scale;
-    c.buffers = kBuffers;
-    if (wm_canvas(g_win, &c) < 0) return;
-    g_canvas = reinterpret_cast<u8 *>(uintptr_t(c.canvas));
-    g_canvas_id = u32(c.canvas);
-    g_stride = c.stride;
-    g_cw = cw;
-    g_ch = ch;
-    fit_picture();
+    u32 w, h;
+    if (!g_pic.wanted(w, h)) return;
+    w = w < 160u ? 160u : w > 1280u ? 1280u : w;
+    h = h < 120u ? 120u : h > 960u ? 960u : h;
+    if (w == g_gw && h == g_gh) return;
+    const u32 ow = g_gw, oh = g_gh;
+    g_gw = w; g_gh = h;
+    if (!make_canvas()) { g_gw = ow; g_gh = oh; return; }
     layout();
-    g_queued = 0;
-    g_shown = -1;
+    if (g_game_up) ol_resize(int(w), int(h));
+    g_pic.rescale(w, h);
+    Line().s("openlara: the picture now ").d(w).s(" x ").d(h).out();
 }
 
 // One of the game window's events
@@ -436,7 +421,7 @@ void game_event(const usys::WmEvent &e)
     {
     case usys::WM_EV_KEY: key(e); break;
     case usys::WM_EV_SHOWN: on_shown(u32(e.x)); break;
-    case usys::WM_EV_RESIZED: resized(e); break;
+    case usys::WM_EV_RESIZED: g_pic.resized(e); break;
     case usys::WM_EV_CLOSE:
         close_all();
         u::exit(0);
@@ -463,46 +448,34 @@ void events(bool block)
     }
 }
 
+// A canvas view g_gw x g_gh for the game's picture (the window's view 0, a new texture replacing
+// any before it).
+bool make_canvas()
+{
+    usys::WmCanvas cq{};
+    cq.w = g_gw; cq.h = g_gh; cq.buffers = kBuffers;                // RGBA8888
+    if (!g_pic.canvas(cq, "openlara")) return false;
+    g_canvas = reinterpret_cast<u8 *>(uintptr_t(cq.canvas));
+    g_canvas_id = cq.canvas;
+    g_stride = cq.stride;
+    g_cw = g_gw;
+    g_ch = g_gh;
+    g_queued = 0;
+    g_shown = -1;
+    return true;
+}
+
 bool open_window()
 {
     usys::WmCreate req{};
-    usys::WmGeometry geo{};
-    const bool have_geo = wm_geometry(-1, &geo) == 0;
-    char scale[8] = "auto";
-    g_config.get("scale", scale, sizeof scale);
-    const u32 preferred = scale[0] >= '1' && scale[0] <= '4' ? u32(scale[0] - '0') : 3u;
-    g_scale = magnify::choose(*g_args, g_gw, g_gh, preferred, have_geo ? &geo : nullptr);
-    req.w = g_gw;
-    req.h = g_gh;
-    req.bg = 0xFF000000u;
-    req.flags = 0;
-    req.buffers = kBuffers;
-    magnify::apply(req, g_scale);
-    if (have_geo)
-    {
-        ui::fit::Place p{-1, -1, i32(req.w * g_scale), i32(req.h * g_scale)};
-        g_state->get("main.x", p.x);
-        g_state->get("main.y", p.y);
-        if (p.x < 0 && p.y < 0)
-        {
-            p.x = (geo.screen_w - (p.w + geo.left + geo.right)) / 2;
-            p.y = (geo.screen_h - (p.h + geo.top + geo.bottom)) / 2;
-        }
-        p = ui::fit::window(p, ui::fit::Screen{geo.screen_w, geo.screen_h, geo.left, geo.top, geo.right, geo.bottom});
-        req.x = p.x; req.y = p.y;
-    }
-    else
-        req.flags |= usys::WM_PLACE_AUTO;
-    g_win = wm_create(&req);
-    if (g_win < 0) { Line().s("openlara: no window: ").d(g_win).out(); return false; }
-    g_canvas = reinterpret_cast<u8 *>(uintptr_t(req.canvas));
-    g_canvas_id = u32(req.canvas);
-    g_stride = req.stride;
-    g_cw = req.w;
-    g_ch = req.h;
+    req.bg = 0xFF000000u;                                           // the filler round the picture while it is resized
+    g_pic.game = true;                                              // a drag asks for another size to draw
+    if (!g_pic.open(req, g_gw, g_gh, *g_state, *g_args, "openlara")) return false;
+    g_win = g_pic.win;
+    if (!make_canvas()) return false;
     wm_title(g_win, ustr("OpenLara"));
-    fit_picture();
     layout();
+    wm_present(g_win);                                              // the window shown
     return true;
 }
 
@@ -540,11 +513,14 @@ void close_all()
 {
     if (g_win >= 0)
     {
-        usys::WmGeometry geo{};
-        if (wm_geometry(g_win, &geo) == 0 && g_state)
+        if (g_state)
         {
-            g_state->set("main.x", geo.x);
-            g_state->set("main.y", geo.y);
+            char r[24];                        // the size the game drew, for next time
+            u32 n = 0;
+            auto num = [&](u32 v) { char t[10]; u32 k = 0; do t[k++] = char('0' + v % 10u); while (v /= 10u); while (k) r[n++] = t[--k]; };
+            num(g_gw); r[n++] = 'x'; num(g_gh); r[n] = 0;
+            g_state->set("res", r);
+            g_pic.save(*g_state);              // where it was and how big
             picture_save();                    // the sliders, and the Picture window's place (it stays open next time)
         }
         wm_destroy(g_win);
@@ -1045,9 +1021,9 @@ int umain(const Args &args)
         };
         if (!strcmp(word, "--frames")) number(g_stop_after);
         else if (!strcmp(word, "--seconds")) number(g_stop_seconds);
-        else if (magnify::is_option(args[a])) {}          // open_window's
+        else if (picture::is_option(args[a])) {}          // open_window's, the size's
         else if (word[0] != '-') cat(level, kPath, word);
-        else { Line().s("openlara: what is ").s(word).s("? (LEVEL, --frames N, --seconds N, --1x..--4x)").out(); return 2; }
+        else { Line().s("openlara: what is ").s(word).s("? (LEVEL, --frames N, --seconds N, --size=..., --res=WxH)").out(); return 2; }
     }
 
     if (!find_data(data))
@@ -1059,8 +1035,8 @@ int umain(const Args &args)
     char size[16] = "960x540";
     g_config.get("size", size, sizeof size);
     parse_size(size, g_gw, g_gh);
-    g_want_w = g_gw;
-    g_want_h = g_gh;
+    if (i32 rw, rh; picture::res(args, g_state, rw, rh, "openlara"))      // --res, or the size it last drew
+        if (rw >= 160 && rh >= 120 && rw <= 1280 && rh <= 960) { g_gw = u32(rw); g_gh = u32(rh); }
     Line().s("openlara: data ").s(data).s(", settings and saved games in ").s(save)
           .s(", ").d(g_gw).s(" x ").d(g_gh).out();
 
@@ -1091,6 +1067,7 @@ int umain(const Args &args)
     while (!ol_quit() && g_win >= 0)
     {
         events(false);
+        apply_wanted();                        // a drag's size: between pictures
         const Clock t0 = clock();
         plat_doing("the game's step", nullptr);
         const bool fresh = ol_update() != 0;

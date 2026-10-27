@@ -202,9 +202,13 @@ Every one is marked `HIRAV:` in the source.
 
 From the Launcher, or `hirav-remote launch /sd/apps/OpenLara.app [LEVEL]` (LEVEL: a path
 under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--seconds N` (a
-report and out), `--1x` .. `--4x`. Settings (`/sd/config/OpenLara/app.cfg`): `data`, `size`
-(960x540, which holds 60 frames a second with room to spare; any shape: 928x696 is the
-largest 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`, `lighting.gamma`,
+report and out), `--res=WxH` (the size the game draws, over `size`; the last one is kept in
+`state.cfg`'s `res`), `--size=WxH|I:O|auto` (the window's scale to open at). The window
+(`software/apps/common/picture.hpp`) shows the game's picture at a scale: Ctrl+F11 / Ctrl+F12 step
+it (RENDER's magnify -- a big window for little drawing -- or minify, smoothed); a drag keeps the
+scale and has the game draw at the window's size over it (160x120 to 1280x960). Settings
+(`/sd/config/OpenLara/app.cfg`): `data`, `size` (960x540, which holds 60 frames a second with room
+to spare; any shape: 928x696 is the largest 4:3 a 1280 x 720 screen fits), `filter`, `mipmap`, `lighting.gamma`,
 `caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, `picture.*`, and for measuring `threads`,
 `vector`, `bench`, `water_test` (every room and the view as if under water),
 `replay = N` (frame N redrawn on one thread, whole and in parts: the game stops for it) and
