@@ -36,7 +36,7 @@
 //
 // THE PICTURE is the canvas's own RGBA8888, drawn straight into a free one of the
 // window's three buffers (sw3dr.lib writes each band there once, from
-// cache); bigger is the window manager's magnify (WM_MAGNIFY -- the GPU draws each
+// cache); bigger is the window manager's magnify (its render size, magnify.hpp -- the GPU draws each
 // pixel N x N).
 //
 // THE DRAWING is sw3dr.lib's (docs/sw3dr.md), in bands of rows: this
@@ -405,13 +405,24 @@ void fit_picture()
     Line().s("openlara: the picture now ").d(w).s(" x ").d(h).s(" (the window's room)").out();
 }
 
+// A resize: a new texture for the window's room, drawn g_scale times as big (wm_canvas) -- the
+// game draws at its size from the next picture; the old one is shown until then.
 void resized(const usys::WmEvent &e)
 {
-    g_canvas = reinterpret_cast<u8 *>(uintptr_t(e.a));
-    g_canvas_id = e.a;
-    g_stride = e.b & ~usys::WM_RESIZE_DONE;
-    g_cw = u32(e.x);
-    g_ch = u32(e.y);
+    const u32 cw = u32(e.x) / g_scale, ch = u32(e.y) / g_scale;
+    if (!cw || !ch || (cw == g_cw && ch == g_ch)) return;
+    usys::WmCanvas c{};
+    c.w = cw;
+    c.h = ch;
+    c.render_w = cw * g_scale;
+    c.render_h = ch * g_scale;
+    c.buffers = kBuffers;
+    if (wm_canvas(g_win, &c) < 0) return;
+    g_canvas = reinterpret_cast<u8 *>(uintptr_t(c.canvas));
+    g_canvas_id = u32(c.canvas);
+    g_stride = c.stride;
+    g_cw = cw;
+    g_ch = ch;
     fit_picture();
     layout();
     g_queued = 0;
@@ -464,8 +475,9 @@ bool open_window()
     req.w = g_gw;
     req.h = g_gh;
     req.bg = 0xFF000000u;
-    req.flags = magnify::flag(g_scale);
+    req.flags = 0;
     req.buffers = kBuffers;
+    magnify::apply(req, g_scale);
     if (have_geo)
     {
         ui::fit::Place p{-1, -1, i32(req.w * g_scale), i32(req.h * g_scale)};
