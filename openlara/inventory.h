@@ -177,13 +177,16 @@ static const OptionItem optControls[] = {
     OptionItem( ),
 #ifndef INV_SINGLE_PLAYER
     OptionItem( OptionItem::TYPE_PARAM,  STR_EMPTY                   , SETTINGS( playerIndex                    ), STR_PLAYER_1,  0, 1 ),
+#ifndef __HIRAV__   /* the keys and controllers are the system's game controls: its dialog opens with this page */
     OptionItem( OptionItem::TYPE_PARAM,  STR_OPT_CONTROLS_GAMEPAD    , SETTINGS( controls[0].joyIndex           ), STR_GAMEPAD_1, 0, 3 ),
+#endif
 #endif
 #ifdef INV_VIBRATION
     OptionItem( OptionItem::TYPE_PARAM,  STR_OPT_CONTROLS_VIBRATION  , SETTINGS( controls[0].vibration          ), STR_OFF,       0, 1 ),
 #endif
     OptionItem( OptionItem::TYPE_PARAM,  STR_OPT_CONTROLS_RETARGET   , SETTINGS( controls[0].retarget           ), STR_OFF,       0, 1 ),
     OptionItem( OptionItem::TYPE_PARAM,  STR_OPT_CONTROLS_MULTIAIM   , SETTINGS( controls[0].multiaim           ), STR_OFF,       0, 1 ),
+#ifndef __HIRAV__
 #ifdef INV_GAMEPAD_ONLY
     OptionItem( OptionItem::TYPE_PARAM,  STR_EMPTY                   , SETTINGS( ctrlIndex                      ), STR_OPT_CONTROLS_KEYBOARD, 0, 0xFF ),
 #else
@@ -205,6 +208,7 @@ static const OptionItem optControls[] = {
     OptionItem( OptionItem::TYPE_KEY,    STR_CTRL_FIRST + cRoll      , SETTINGS( controls[0].keys[ cRoll      ] ), STR_KEY_FIRST ),
     OptionItem( OptionItem::TYPE_KEY,    STR_CTRL_FIRST + cInventory , SETTINGS( controls[0].keys[ cInventory ] ), STR_KEY_FIRST ),
     OptionItem( OptionItem::TYPE_KEY,    STR_CTRL_FIRST + cStart     , SETTINGS( controls[0].keys[ cStart     ] ), STR_KEY_FIRST ),
+#endif
 };
 
 static OptionItem optControlsPlayer[COUNT(optControls)];
@@ -994,6 +998,9 @@ struct Inventory {
                 break;
             }
             case TR::Entity::INV_CONTROLS :
+            #ifdef __HIRAV__
+                plat_controls_dialog();     // the keys and controllers: the system's dialog, beside the page
+            #endif
                 Core::settings.playerIndex = 0;
                 #ifdef INV_GAMEPAD_ONLY
                     Core::settings.ctrlIndex = 1;

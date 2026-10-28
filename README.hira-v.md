@@ -217,8 +217,14 @@ seconds the console has what a picture took (the game's step, the drawing, the w
 free buffer), and the renderer's own line: the draws by kind, the faces kept, culled and
 clipped, and the time recording, preparing and drawing.
 
-The keys are the game's own (arrows, Ctrl action, Alt jump, Shift walk, Space draw weapons,
-Esc the inventory); its menus remap them. F12 is the Picture window's.
+The controls are the system's game controls (docs/Gamepads.md, "OpenLara"): for each of two
+players, the game's 14 actions bound to keys and/or a game controller's controls, and four axes
+(its analog sticks: move and look), in `/sd/config/OpenLara/controls.cfg` over
+`controls.base.cfg` (the game's own keys: arrows, Ctrl action, Alt jump, Shift walk, Space draw
+weapons, Esc the inventory). Choosing Controls in the inventory opens the system's dialog beside
+the game's page, whose key rows are gone (Retarget and Multi-aim stay). The game's
+`Input::update` reads them once a tick (`openlara/input.h` under `__HIRAV__`, `hirav/plat.h`
+`plat_controls_*`). F12 is the Picture window's.
 
 ## History
 

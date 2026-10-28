@@ -231,6 +231,20 @@ namespace Input {
     void update() {
         bool newState[MAX_PLAYERS][cMAX];
 
+    #ifdef __HIRAV__
+        // The system's game controls (hirav/plat.h): each player's actions, and the analog sticks
+        // from the axes bound to them (a stick's up is its -1, as a controller's Y gives it).
+        plat_controls_begin();
+        for (int j = 0; j < COUNT(Core::settings.controls); j++) {
+            lastState[j] = cMAX;
+            for (int i = 0; i < cMAX; i++)
+                newState[j][i] = plat_control_down(j, i) || hmd.state[i];
+            Joystick &jy = joy[Core::settings.controls[j].joyIndex];
+            jy.L = vec2(float(plat_control_axis(j, OL_CTL_MOVE_X)), float(plat_control_axis(j, OL_CTL_MOVE_Y))) * (1.0f / 32767.0f);
+            jy.R = vec2(float(plat_control_axis(j, OL_CTL_LOOK_X)), float(plat_control_axis(j, OL_CTL_LOOK_Y))) * (1.0f / 32767.0f);
+        }
+        plat_controls_end();
+    #else
         for (int j = 0; j < COUNT(Core::settings.controls); j++) {
             lastState[j] = cMAX;
             Core::Settings::Controls &ctrl = Core::settings.controls[j];
@@ -239,6 +253,7 @@ namespace Input {
                 newState[j][i] = (c.key != ikNone && down[c.key]) || (c.joy != jkNone && joy[ctrl.joyIndex].down[c.joy]) || hmd.state[i];
             }
         }
+    #endif
 
     // update touch controls
         if (touchTimerTap > 0.0f)

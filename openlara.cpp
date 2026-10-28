@@ -27,6 +27,13 @@
 // folder of the settings. The game writes its settings and saved games beside
 // this app's settings (/sd/config/OpenLara/).
 //
+// THE CONTROLS are the system's (lib/libu/upadmap.hpp; docs/Gamepads.md "Game controls"): for each
+// of two players, the game's 14 actions -- each bound to a game controller's control and/or a key --
+// and four axes (the analog sticks it knows: move, look), in /sd/config/OpenLara/controls.cfg (until
+// the dialog makes it, controls.base.cfg: OpenLara's default keys). Choosing Controls in the
+// inventory opens the system's dialog beside its page (whose key rows are gone; its Retarget and
+// Multi-aim stay). The game reads them once a tick (hirav/plat.h, plat_controls_*).
+//
 // THE SETTINGS, /sd/config/OpenLara/app.cfg over app.base.cfg (ucfg):
 //
 //   data = /net/data/assets/TR1_GOLD/   where DATA/ is; one line a folder, in order
@@ -58,6 +65,7 @@
 #include "ui/state.hpp"                 // the Picture window's place, kept in state.cfg
 #include "plat.h"
 #include "lib/ui.hpp"                   // the Picture window (F12): ui.lib, linked at load
+#include "upadmap.hpp"                  // the game controls (lib/libu)
 #include <riscv_vector.h>
 #include <stdio.h>
 
@@ -339,9 +347,19 @@ void picture_toggle()
     picture_save(false);                       // open: so it opens again next time (where: not placed yet)
 }
 
+// The game controls (plat_controls_*): their names, in plat.h's order -- ControlKey's, then the axes.
+const char *const kControls[OL_CTL_COUNT] = {
+    "Left", "Right", "Forward", "Back", "Jump", "Walk", "Action", "Draw weapons",
+    "Look", "Duck", "Dash", "Roll", "Inventory", "Start",
+    "Move left-right:axis", "Move forward-back:axis", "Look left-right:axis", "Look up-down:axis",
+};
+const char *const kPlayers[] = {"Player 1", "Player 2"};
+upadmap::Input *g_controls = nullptr;
+
 void key(const usys::WmEvent &e)
 {
     if (g_pic.key(e)) return;                     // Ctrl+F11 / Ctrl+F12: the next whole size (picture.hpp)
+    if (g_controls) g_controls->key(e);           // (it passes over repeats itself)
     const bool down = e.y & usys::KEY_PRESSED;
     if (e.y & usys::KEY_REPEAT) return;          // the game sees a key held, not its repeats
     const u32 code = usys::key_usage(e.a);
@@ -362,6 +380,7 @@ void key(const usys::WmEvent &e)
 
 void release_all()
 {
+    if (g_controls) g_controls->all_up();
     for (bool &d : g_down) d = false;
     ol_release_all();
 }
@@ -852,6 +871,16 @@ uint64_t plat_time_us(void)
 
 void plat_log(const char *line) { Line().s(line).out(); }
 
+void plat_controls_begin(void) { if (g_controls) g_controls->poll(); }
+int  plat_control_down(int pl, int f) { return g_controls && pl >= 0 && f >= 0 && f < OL_CTL_COUNT && g_controls->down(u32(pl), u32(f)); }
+int  plat_control_axis(int pl, int f) { return g_controls && pl >= 0 && f >= 0 && f < OL_CTL_COUNT ? int(g_controls->axis(u32(pl), u32(f))) : 0; }
+void plat_controls_end(void) { if (g_controls) g_controls->end_frame(); }
+void plat_controls_dialog(void)
+{
+    if (g_controls && g_controls->open_dialog("OpenLara", kPlayers, 2) <= 0)
+        Line().s("openlara: the controls dialog would not start").out();
+}
+
 int plat_setting(const char *key, int dflt)
 {
     char v[16] = {};
@@ -1009,6 +1038,14 @@ int umain(const Args &args)
     parse_size(size, g_gw, g_gh);
     if (i32 rw, rh; picture::res(args, g_state, rw, rh, "openlara"))      // --res, or the size it last drew
         if (rw >= 160 && rh >= 120 && rw <= 1280 && rh <= 960) { g_gw = u32(rw); g_gh = u32(rh); }
+    {
+        // The controls: controls.cfg beside the game's files, over its base (upadmap).
+        static char controls[kPath];
+        cat(controls, kPath, save, "controls.cfg");
+        g_controls = new upadmap::Input();
+        g_controls->begin(controls, kControls, OL_CTL_COUNT, 2);
+        if (!g_controls->load()) Line().s("openlara: controls: neither ").s(controls).s(" nor its .base.cfg -- no keys").out();
+    }
     Line().s("openlara: data ").s(data).s(", settings and saved games in ").s(save)
           .s(", ").d(g_gw).s(" x ").d(g_gh).out();
 

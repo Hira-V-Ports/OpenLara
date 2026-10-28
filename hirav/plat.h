@@ -50,6 +50,23 @@ enum {
 };
 
 // ---- the frontend's ----------------------------------------------------------
+// The game's controls (the system's: lib/libu/upadmap.hpp, docs/Gamepads.md "Game controls"):
+// for each of two players, OpenLara's 14 actions (core.h's ControlKey, in its order) bound to a
+// game controller's control and/or a key, and 4 axes (the analog sticks the game knows) bound to
+// a controller's whole axes -- in /sd/config/OpenLara/controls.cfg (its defaults
+// controls.base.cfg), edited in the system's dialog (Controls, in the inventory). The game's
+// Input::update reads them once a tick (openlara/input.h, __HIRAV__).
+enum {
+	OL_CTL_BUTTONS = 14,                    // ControlKey's cMAX: cLeft ... cStart
+	OL_CTL_MOVE_X = OL_CTL_BUTTONS, OL_CTL_MOVE_Y, OL_CTL_LOOK_X, OL_CTL_LOOK_Y,
+	OL_CTL_COUNT
+};
+void     plat_controls_begin(void);                 // before reading: the controllers read
+int      plat_control_down(int player, int f);      // a button function held (or pressed since)
+int      plat_control_axis(int player, int f);      // an axis function: -32768 .. 32767, 0 for none
+void     plat_controls_end(void);                   // after: a key pressed and let go is let go now
+void     plat_controls_dialog(void);                // the system's dialog for them
+
 uint32_t plat_ticks_ms(void);           // a monotonic clock
 uint64_t plat_time_us(void);            // the same, in microseconds
 int      plat_setting(const char *key, int dflt);   // an integer from the app's settings (on/off: 1/0)

@@ -4,13 +4,14 @@
 //
 // Hosted C++ against newlib's headers, as the game is written; its C library is
 // hirav/compat.cpp, and everything of Hira-V's comes through hirav/plat.h.
+#include "plat.h"                       // (first: the engine's input.h reads the controls through it)
 #include "game.h"
-#include "plat.h"
 
 static_assert(OL_KEY_LEFT == ikLeft && OL_KEY_ENTER == ikEnter && OL_KEY_ALT == ikAlt, "plat.h's keys");
 static_assert(OL_KEY_0 == ik0 && OL_KEY_A == ikA && OL_KEY_N0 == ikN0 && OL_KEY_F1 == ikF1, "plat.h's keys");
 static_assert(OL_KEY_MINUS == ikMinus && OL_KEY_BACK == ikBack, "plat.h's keys");
 static_assert(sizeof(Sound::Frame) == 4, "a stereo frame of two int16");
+static_assert(OL_CTL_BUTTONS == cMAX && cLeft == 0 && cStart == cMAX - 1, "plat.h's controls are ControlKey's");
 
 // ---- what core.h and utils.h ask of a platform ---------------------------------
 int osGetTimeMS() { return int(plat_ticks_ms()); }
