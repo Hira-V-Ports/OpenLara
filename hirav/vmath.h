@@ -4,6 +4,7 @@
 // OpenLara): what the effects need (the caustics, the wobble, the ripple).
 #if defined(__riscv_vector)
 #include <riscv_vector.h>
+#include "thvcompat.hpp"                 // what XTheadVector (the C920) lacks, as 1.0 names it
 
 namespace hv {
 

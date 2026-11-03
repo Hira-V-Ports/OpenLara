@@ -67,6 +67,7 @@
 #include "lib/ui.hpp"                   // the Picture window (F12): ui.lib, linked at load
 #include "upadmap.hpp"                  // the game controls (lib/libu)
 #include <riscv_vector.h>
+#include "thvcompat.hpp"                 // what XTheadVector (the C920) lacks, as 1.0 names it
 #include <stdio.h>
 
 using namespace u;
