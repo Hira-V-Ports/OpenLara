@@ -4,7 +4,7 @@
 [openlara/LICENSE](openlara/LICENSE)) is Tomb Raider (1996) on an engine of its own. This
 folder is its Hira-V port, `OpenLara.app`: built for the Blackhole alone for now
 (`X280_ONLY_DYN` in `software/Makefile`). How it was done and what it taught:
-[docs/OpenLara_Porting.md](../../../docs/OpenLara_Porting.md).
+[software/ports/OpenLara/docs/OpenLara_Porting.md](docs/OpenLara_Porting.md).
 
 **Status (2026-10-26).** Tested working on the Blackhole (2026-10-26). Built and tested for
 the Blackhole alone (`X280_ONLY_DYN`); its renderer,
