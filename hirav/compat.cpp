@@ -338,7 +338,8 @@ size_t fread(void *out, size_t size, size_t count, FILE *f)
 size_t fwrite(const void *data, size_t size, size_t count, FILE *f)
 {
 	if (!f || !size) return 0;
-	if (is_console(f)) { fputs(static_cast<const char *>(data), f); return count; }
+	// exactly size * count bytes: fwrite's data is not a string (no NUL to stop at, or one inside)
+	if (is_console(f)) { console_put(static_cast<const char *>(data), size * count); return count; }
 	HvFile *h = reinterpret_cast<HvFile *>(f);
 	h->buf_len = 0;                       // what was read ahead may be what is written over
 	if (hv_seek(h->fd, h->pos, HV_SEEK_SET) < 0) return 0;
