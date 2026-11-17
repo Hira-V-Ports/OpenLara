@@ -1,7 +1,7 @@
 // sys.cpp -- hirav/hv_sys.h over Hira-V's calls, for the game's C library
 // (Hira-V; not part of OpenLara). The game is hosted, built against newlib's
 // headers, and cannot include libu; this unit is built freestanding, as the
-// app is, and gives it plain C calls. As Descent's (Descent/hirav/sys.cpp).
+// app is, and gives it plain C calls. As DXX-Rebirth's (DXX-Rebirth/hirav/sys.cpp).
 #include "libu.hpp"
 #include "hv_sys.h"
 

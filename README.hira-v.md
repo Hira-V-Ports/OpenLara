@@ -35,8 +35,8 @@ in `/sd/config/OpenLara/`.
 
 The engine is header-only C++; `hirav/game.cpp` includes `game.h`, so the whole game is one
 unit, compiled hosted (`-std=gnu++17`, against newlib's headers, `-O3`) with neither newlib
-nor libstdc++ linked, as Descent is: their code addresses its data absolutely, which an image
-the loader moves cannot have. `hirav/compat.cpp` is the C library it calls -- Descent's, with
+nor libstdc++ linked, as DXX-Rebirth is: their code addresses its data absolutely, which an image
+the loader moves cannot have. `hirav/compat.cpp` is the C library it calls -- DXX-Rebirth's, with
 stdio's `FILE` made real (the game reads its levels, music and saved games with `fopen`; each
 `FILE` has a 16 KiB read buffer of its own), plus `qsort` and `rand`. `<math.h>` is umath's.
 

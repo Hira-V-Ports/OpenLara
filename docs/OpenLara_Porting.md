@@ -40,11 +40,11 @@ The port's own code:
   update, resize, render, key, sound, quit) and `plat_*` (the frontend's: the clock,
   settings, log, a recursive mutex, `plat_parallel`/`plat_workers` for the drawing threads,
   `plat_doing`/`plat_done` for the stall watch). Plain C both ways.
-- **`hirav/compat.cpp`**: the C library the game calls -- Descent's, with stdio's `FILE` made
+- **`hirav/compat.cpp`**: the C library the game calls -- DXX-Rebirth's, with stdio's `FILE` made
   real (levels, music and saved games are read with `fopen`; each `FILE` has its own 16 KiB
   read buffer), plus `qsort` and `rand`. `<math.h>` is umath's.
 - **`hirav/sys.cpp`, `hirav/hv_sys.h`**: Hira-V's files and clock as plain C for that library
-  (`hv_open`, `hv_read`, ...), as Descent's.
+  (`hv_open`, `hv_read`, ...), as DXX-Rebirth's.
 - **`hirav/gapi_hv.h`**: the game's graphics interface, in place of `gapi/sw.h` (section 3).
 - **`hirav/vmath.h`**: a sine in vector lanes, for the light.
 - **`openlara.cpp`**: the frontend -- the window, the keys, the sound, the loop.
@@ -57,7 +57,7 @@ game then takes its fixed-function path (FFP: the PSP's and the old software ren
 
 ## 2. Hosted headers, no hosted library
 
-As Descent: the game is hosted C++ (`-std=gnu++17`, `-O3`) compiled against newlib's headers,
+As DXX-Rebirth: the game is hosted C++ (`-std=gnu++17`, `-O3`) compiled against newlib's headers,
 with neither newlib nor libstdc++ linked -- their code addresses its data absolutely, which an
 image the loader moves cannot have. The frontend and `sys.cpp` are freestanding over libu, as
 every app is; the game cannot include libu, and the frontend cannot include the game, so
@@ -278,7 +278,7 @@ was closed by those figures, and 3D Demo and OpenLara are tested working there (
   (`vertexOne`) and sw3dr.lib runs there, but the frontend includes `<riscv_vector.h>` and its
   44.1 -> 48 kHz resampler is vector code with no scalar path, the heap asked for is 64-192 MB (`info.cfg`), and one
   hart would draw. Not measured.
-- **Four buffers and the pace** (`apps/common/pacer.hpp`, 2026-10-27, as Descent's): each
+- **Four buffers and the pace** (`apps/common/pacer.hpp`, 2026-10-27, as DXX-Rebirth's): each
   present `WM_PRESENT_LATEST`; the next picture begun as late as it can be and be ready for the
   window manager's next take (`WM_EV_FRAME`'s `b`). Not built or measured on the Blackhole yet.
 - **sw3dr.lib** ([`sw3dr.md`](../../../../docs/sw3dr.md) §9): 32-bit indices; non-square mip-mapped textures;

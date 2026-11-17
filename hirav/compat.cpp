@@ -3,9 +3,9 @@
 //
 // The game is hosted C++, compiled against newlib's HEADERS with newlib not
 // linked (its code addresses its data absolutely, which a program the loader
-// moves cannot have -- Descent, QuickNES and FrodoC64 found the same). libu has
+// moves cannot have -- DXX-Rebirth, QuickNES and FrodoC64 found the same). libu has
 // the heap, mem*, operator new/delete and __cxa_pure_virtual; <math.h> is
-// umath's. What is left is here -- most of it Descent's (Descent/hirav/compat.cpp),
+// umath's. What is left is here -- most of it DXX-Rebirth's (DXX-Rebirth/hirav/compat.cpp),
 // with stdio's FILE made real, since OpenLara reads its levels, music and
 // saved games through fopen:
 //

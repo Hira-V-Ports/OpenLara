@@ -3,7 +3,7 @@
 // hv_sys.h -- the files, clock and console the game's C library stands on
 // (Hira-V; not part of OpenLara). Plain C calls, implemented by hirav/sys.cpp
 // (freestanding, over libu: the game's own units are hosted, against newlib's
-// headers, and cannot include libu). As Descent's (Descent/hirav/hv_sys.h).
+// headers, and cannot include libu). As DXX-Rebirth's (DXX-Rebirth/hirav/hv_sys.h).
 #include <stdint.h>
 
 #ifdef __cplusplus
