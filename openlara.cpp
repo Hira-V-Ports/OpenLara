@@ -66,8 +66,10 @@
 #include "plat.h"
 #include "lib/ui.hpp"                   // the Picture window (F12): ui.lib, linked at load
 #include "upadmap.hpp"                  // the game controls (lib/libu)
+#if defined(__riscv_vector)
 #include <riscv_vector.h>
 #include "thvcompat.hpp"                 // what XTheadVector (the C920) lacks, as 1.0 names it
+#endif
 #include <stdio.h>
 
 using namespace u;
@@ -699,6 +701,17 @@ void stretch(i16 *out, u32 m)
 {
     const u32 *src = reinterpret_cast<const u32 *>(g_src);
     u32 *dst = reinterpret_cast<u32 *>(out);
+#if !defined(__riscv_vector)                // (the K3's build: OpenLara's own code without the vector unit)
+    for (u32 i = 0; i < m; ++i)
+    {
+        const u32 ph = g_phase + i * kStep, at = ph >> 16;
+        const i32 f = i32((ph & 0xFFFF) >> 1);
+        const u32 a = src[at], b = src[at + 1];
+        auto mix = [&](i32 x, i32 y) { return x + (((y - x) * f) >> 15); };
+        const i32 l = mix(i32(i16(a)), i32(i16(b))), r = mix(i32(a) >> 16, i32(b) >> 16);
+        dst[i] = (u32(l) & 0xFFFF) | (u32(r) << 16);
+    }
+#else
     for (u32 i = 0; i < m;)
     {
         const size_t vl = __riscv_vsetvl_e32m2(m - i);
@@ -716,6 +729,7 @@ void stretch(i16 *out, u32 m)
                                                              __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(r), 16, vl), vl), vl);
         i += u32(vl);
     }
+#endif
 }
 
 void audio_fill()
@@ -891,6 +905,13 @@ int plat_setting(const char *key, int dflt)
     int n = 0;
     for (const char *c = v; *c >= '0' && *c <= '9'; ++c) n = n * 10 + (*c - '0');
     return v[0] >= '0' && v[0] <= '9' ? n : dflt;
+}
+
+const char *plat_setting_text(const char *key)
+{
+    static char v[64];
+    v[0] = 0;
+    return g_config.get(key, v, sizeof v) && v[0] ? v : nullptr;
 }
 
 // usys::Mutex is not recursive and the game's are (pthreads' RECURSIVE, as its
