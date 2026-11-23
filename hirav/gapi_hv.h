@@ -917,6 +917,9 @@ namespace GAPI {
         cfg.mip_max   = plat_setting("mipmap", 1) ? 4 : 0;
         cfg.replay    = plat_setting("replay", 0);
         cfg.log       = plat_log;
+        // the engine, by the vector length (`accel.rvv.vlen`: docs/sw3dr.md 7c): the K3's 256 or 1024,
+        // the Blackhole's 512, or none -- sw3dr.lib pins the game to that kind of hart and says so
+        cfg.vlen      = plat_setting_text("accel.rvv.vlen");
         swr = sw3dr::create(&olJobs, cfg);
         if (plat_setting("bench", 0)) swr->bench();
         LOG("Renderer : %s\n", "Hira-V sw3dr.lib (perspective-correct, depth, RVV, prepared and drawn over the harts)");

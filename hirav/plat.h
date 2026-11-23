@@ -70,6 +70,7 @@ void     plat_controls_dialog(void);                // the system's dialog for t
 uint32_t plat_ticks_ms(void);           // a monotonic clock
 uint64_t plat_time_us(void);            // the same, in microseconds
 int      plat_setting(const char *key, int dflt);   // an integer from the app's settings (on/off: 1/0)
+const char *plat_setting_text(const char *key);    // a setting's text as it is, or null (kept until the next call)
 void     plat_log(const char *line);    // one line to the console (no newline)
 void    *plat_mutex_new(void);          // a recursive mutex
 void     plat_mutex_free(void *m);
