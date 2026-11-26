@@ -492,12 +492,17 @@ namespace GAPI {
         float *const *o = out;
         const char *src = reinterpret_cast<const char*>(vb);
         const ptrdiff_t st = ptrdiff_t(sizeof(Vertex));
-        // each 32 vertices first copied whole, loads in a row (the vector unit's
+        // each pass's vertices first copied whole, loads in a row (the vector unit's
         // strided loads take their cache misses one element at a time: from memory
-        // the vertices cost ~4x what they do from the cache)
-        Vertex here[32];
+        // the vertices cost ~4x what they do from the cache). A pass is at most kHere
+        // vertices, whatever the VLEN: e32m2 holds 32 at VLEN 512 and 64 at the K3's
+        // 1024, which overran a 32-vertex buffer here (the stack, a return address:
+        // the K3's first run at 1024, 2026-11-26)
+        constexpr size_t kHere = 64;
+        Vertex here[kHere];
         for (int i = 0; i < n;) {
-            const size_t vl = __riscv_vsetvl_e32m2(size_t(n - i));
+            const size_t left = size_t(n - i);
+            const size_t vl = __riscv_vsetvl_e32m2(left < kHere ? left : kHere);
             sw3dr::copy(here, src + size_t(i) * sizeof(Vertex), vl * sizeof(Vertex));
             const char *q = reinterpret_cast<const char*>(here);
             auto s16 = [&](size_t off) {

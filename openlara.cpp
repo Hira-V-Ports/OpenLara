@@ -66,6 +66,9 @@
 #include "plat.h"
 #include "lib/ui.hpp"                   // the Picture window (F12): ui.lib, linked at load
 #include "upadmap.hpp"                  // the game controls (lib/libu)
+#if defined(OL_PIN_FIRST)
+#include "rvvsel.hpp"                   // the K3: the process pinned to one VLEN first (umain)
+#endif
 #if defined(__riscv_vector)
 #include <riscv_vector.h>
 #include "thvcompat.hpp"                 // what XTheadVector (the C920) lacks, as 1.0 names it
@@ -895,6 +898,24 @@ void plat_controls_dialog(void)
     if (g_controls && g_controls->open_dialog("OpenLara", kPlayers, 2) <= 0)
         Line().s("openlara: the controls dialog would not start").out();
 }
+
+#if defined(OL_PIN_FIRST)
+// THE K3, PINNED BEFORE ANY OF THE GAME RUNS: its code is built for the vector unit at VLEN 256 or more, and a
+// process's vector code runs on harts of one VLEN alone -- the kernel pins it at its first vector instruction,
+// to whichever kind it is on then. The game's own static initializer is vector code (game.o: 173 vector
+// instructions), and it ran before umain, so the process was pinned by chance -- to the A100s (1024) half the
+// time, whatever accel.rvv.vlen said. So the choice is made here: a constructor of this scalar file with the
+// first priority, before every other (dyn.ld sorts them), from the settings of the app by its own name (no
+// Args yet), as sw3dr.lib will choose -- its engine is then this same VLEN's. Chosen off: the kernel pins at
+// the first vector instruction after all, and sw3dr's picture is scalar.
+__attribute__((constructor(101))) static void pin_first()
+{
+    constexpr rvvsel::Set kFrom256 = rvvsel::Set(~0u) & ~(rvvsel::of(256) - 1u) & ((rvvsel::of(65536) << 1) - 1u);
+    ucfg::Cfg c = ucfg::Cfg::app("OpenLara");
+    char v[64] = {};
+    (void)rvvsel::select("openlara", c.get("accel.rvv.vlen", v, sizeof v) && v[0] ? v : nullptr, kFrom256);
+}
+#endif
 
 int plat_setting(const char *key, int dflt)
 {
