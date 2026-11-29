@@ -57,6 +57,7 @@
 // keeps the ring a few display frames ahead and stretches that to the
 // machine's 48 kHz (linear, a phase carried from one block to the next).
 #include "libu.hpp"
+#include "audiostream.hpp"
 #include "ucfg.hpp"
 #include "picture.hpp"
 #include "pacer.hpp"
@@ -677,12 +678,7 @@ void watch_thread(u32)
 // ---------------------------------------------------------------------------
 //  The sound: the game's 44.1 kHz, stretched to 48 kHz, into the ring
 // ---------------------------------------------------------------------------
-struct alignas(16) AudioBuf {
-    usys::AudioRing h;
-    i16 s[2 * kRing];
-};
-AudioBuf *g_abuf = nullptr;
-i32 g_stream = -1;
+constinit u::audio::Stream g_snd;         // stereo, 16-bit: a planar stream (u::audio::Stream, docs/Audio-Graph.md §9)
 u32 g_per = 800;                          // frames a display frame
 constexpr u32 kAudioStack = 65536;
 constexpr u32 kChunk = 512;               // the game's frames a block, at most
@@ -697,13 +693,12 @@ constexpr u32 kStep = u32((u64(kGameRate) << 16) / kRate);   // 44100/48000 in 1
 
 u64 g_mix_us = 0, g_fill_us = 0;          // the game's mixer's time, and the whole fill's (the 5 s report)
 
-// m frames out at g_phase on: each between the game's two frames around it,
+// m frames out at g_phase on, into the left and right planes: each between the game's two frames around it,
 // a + (b - a) x f a channel (f to 15 bits: the product fits 32), 32 at a time --
 // the two frames gathered as words, the channels their halves
-void stretch(i16 *out, u32 m)
+void stretch(i16 *outl, i16 *outr, u32 m)
 {
     const u32 *src = reinterpret_cast<const u32 *>(g_src);
-    u32 *dst = reinterpret_cast<u32 *>(out);
 #if !defined(__riscv_vector)                // (the K3's build: OpenLara's own code without the vector unit)
     for (u32 i = 0; i < m; ++i)
     {
@@ -712,7 +707,8 @@ void stretch(i16 *out, u32 m)
         const u32 a = src[at], b = src[at + 1];
         auto mix = [&](i32 x, i32 y) { return x + (((y - x) * f) >> 15); };
         const i32 l = mix(i32(i16(a)), i32(i16(b))), r = mix(i32(a) >> 16, i32(b) >> 16);
-        dst[i] = (u32(l) & 0xFFFF) | (u32(r) << 16);
+        outl[i] = i16(l);
+        outr[i] = i16(r);
     }
 #else
     for (u32 i = 0; i < m;)
@@ -728,8 +724,8 @@ void stretch(i16 *out, u32 m)
         };
         const vint32m2_t l = mix(__riscv_vsra_vx_i32m2(__riscv_vsll_vx_i32m2(a, 16, vl), 16, vl), __riscv_vsra_vx_i32m2(__riscv_vsll_vx_i32m2(b, 16, vl), 16, vl));
         const vint32m2_t r = mix(__riscv_vsra_vx_i32m2(a, 16, vl), __riscv_vsra_vx_i32m2(b, 16, vl));
-        __riscv_vse32_v_u32m2(dst + i, __riscv_vor_vv_u32m2(__riscv_vand_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(l), 0xFFFF, vl),
-                                                             __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_i32m2_u32m2(r), 16, vl), vl), vl);
+        __riscv_vse16_v_i16m1(outl + i, __riscv_vncvt_x_x_w_i16m1(l, vl), vl);   // each channel to its plane, narrowed
+        __riscv_vse16_v_i16m1(outr + i, __riscv_vncvt_x_x_w_i16m1(r, vl), vl);
         i += u32(vl);
     }
 #endif
@@ -738,7 +734,7 @@ void stretch(i16 *out, u32 m)
 void audio_fill()
 {
     const Clock f0 = clock();
-    usys::AudioRing &h = g_abuf->h;
+    usys::AudioRing &h = g_snd.header();
     audio_space(&h, kRing);
     const u32 queued = h.write - __atomic_load_n(&h.read, __ATOMIC_ACQUIRE);
     const u32 want = kAhead * g_per;
@@ -767,7 +763,7 @@ void audio_fill()
         const u32 ahead = u32((((u64(g_src_n - 1)) << 16) - 1 - g_phase) / kStep) + 1;
         u32 m = n < ahead ? n : ahead;
         if (m > kRing - w % kRing) m = kRing - w % kRing;
-        stretch(g_abuf->s + 2 * (w % kRing), m);
+        stretch(g_snd.s16(0) + w % kRing, g_snd.s16(1) + w % kRing, m);
         g_phase += m * kStep;
         w += m;
         n -= m;
@@ -791,19 +787,11 @@ void audio_thread(u32)
 
 bool sound_open()
 {
-    g_abuf = static_cast<AudioBuf *>(aligned_alloc(16, sizeof(AudioBuf)));
-    if (!g_abuf) return false;
-    g_abuf->h = usys::AudioRing{};
-    memset(g_abuf->s, 0, sizeof g_abuf->s);
-    usys::AudioOpen ao{};
-    ao.ring = uintptr_t(g_abuf);
-    ao.samples = kRing;
-    ao.channels = 2;
-    ao.volume = usys::AUDIO_UNITY;
-    ao.pan = 0;
-    g_stream = audio_open(&ao);
-    if (g_stream < 0) { Line().s("openlara: no sound: ").d(g_stream).out(); return false; }
-    g_per = ao.per_frame ? ao.per_frame : 800;
+    u::audio::Stream::Config sc;                 // the planes start silent (open zeroes them)
+    sc.channels = 2; sc.sample = u::audio::Sample::S16; sc.samples = kRing;
+    const i32 e = g_snd.open(sc);
+    if (e < 0) { Line().s("openlara: no sound: ").d(e).out(); return false; }
+    g_per = g_snd.per_frame() ? g_snd.per_frame() : 800;
     g_audio_thread = thread_spawn(audio_thread, 0, kAudioStack) >= 0;
     if (!g_audio_thread) say("no audio thread: no sound");
     return true;
@@ -817,8 +805,7 @@ void sound_close()
         for (u32 i = 0; i < 500 && !g_audio_done; ++i) sleep_ms(1);
         g_audio_thread = false;
     }
-    if (g_stream >= 0) audio_close(g_stream);
-    g_stream = -1;
+    g_snd.close();
 }
 
 // ---------------------------------------------------------------------------
