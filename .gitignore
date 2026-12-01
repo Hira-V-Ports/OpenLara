@@ -1,0 +1,49 @@
+# Build products: Hira-V builds this port into software/build_out/, never here;
+# these catch a stray local build.
+/obj/
+*.o
+*.a
+*.d
+*.elf
+*.bin
+*.sym
+*.dyn.o
+# Tomb Raider's game data (Core Design's): copyrighted, never committed. The
+# app reads it from /net/data/assets/TR1_GOLD/ or /sd/data/assets/TR1_GOLD/;
+# these keep a copy put here for testing out of git.
+/TR1_GOLD/
+/DATA/
+/data/
+/audio/
+/FMV/
+/fmv/
+/level/
+*.PHD
+*.phd
+*.TR2
+*.tr2
+*.PSX
+*.psx
+*.SAT
+*.sat
+*.PCX
+*.pcx
+*.RPL
+*.rpl
+*.ogg
+*.mp3
+*.wav
+*.cue
+*.iso
+# What the game writes: its settings and saved games
+/savegame.dat
+/settings
+# Editor and OS clutter
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+*~
+*.swp
+.vscode/
+.idea/

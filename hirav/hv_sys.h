@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
 #ifndef HIRAV_HV_SYS_H
 #define HIRAV_HV_SYS_H
 // hv_sys.h -- the files, clock and console the game's C library stands on

@@ -17,10 +17,10 @@ Hira-V as an app bundle. Hira-V's `software/ports/README.md` describes them all.
 
 ## Licence
 
-BSD 2-Clause: [LICENCE.txt](LICENCE.txt) has the full text (upstream's, also kept as
+BSD 2-Clause: [LICENSE.txt](LICENSE.txt) has the full text (upstream's, also kept as
 [openlara/LICENSE](openlara/LICENSE)) and notes on the libraries in `openlara/libs/`. One of them,
-minimp3, is LGPL-2.1-or-later and is linked statically into the app (see LICENCE.txt).
-Hira-V's own files here (below) have no licence stated yet: Hira-V itself names none (see LICENCE.txt).
+minimp3, is LGPL-2.1-or-later and is linked statically into the app (see LICENSE.txt).
+Hira-V's own files here (the table below) are under the Mozilla Public License 2.0 (MPL-2.0), as is the Hira-V SDK the port builds against; each of their source files carries MPL-2.0's notice, and the MPL-2.0 text is at the end of LICENSE.txt. `hirav/gapi_hv.h` also hold code or tables taken from upstream, so they carry no MPL notice; LICENSE.txt says why.
 
 ## What Hira-V changed and added
 
@@ -71,7 +71,7 @@ test there recorded. See [README.hira-v.md](README.hira-v.md), "Status".
 Tomb Raider's data, which is Core Design's and not free to give away: the CD's `DATA/` folder
 (`TITLE.PHD`, `GYM.PHD`, `LEVEL1.PHD` ..., the cutscenes, the `.PCX` pictures), the CD's audio
 tracks 2 to 10 as Ogg Vorbis in `audio/1/002.ogg` ... `010.ogg`, and the FMVs in `FMV/`. None are in
-this repository. They are looked for under the settings' `data` folders:
+this repository (`.gitignore` keeps them out). They are looked for under the settings' `data` folders:
 `/net/data/assets/TR1_GOLD/`, then `/sd/data/assets/TR1_GOLD/`. The game keeps its settings and
 saved games in `/sd/config/OpenLara/`.
 
@@ -82,8 +82,8 @@ ROMs, disk images and game data are never committed to this repository.
 - No emulator test of the game (sw3dr.lib's scalar path has one).
 - Not on the Tang: the vertex stage's water effects and `anim_fade` are vector code only, and the
   heap it asks for is 64-192 MB.
-- This repository has no `.gitignore` of its own; the game data is kept out by never being put
-  here.
+- Its `.gitignore` keeps the game's data, what the game writes, build products and editor
+  clutter out of git.
 
 ## Using it
 

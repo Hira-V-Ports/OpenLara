@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
 // sys.cpp -- hirav/hv_sys.h over Hira-V's calls, for the game's C library
 // (Hira-V; not part of OpenLara). The game is hosted, built against newlib's
 // headers, and cannot include libu; this unit is built freestanding, as the

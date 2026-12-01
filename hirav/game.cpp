@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
 // game.cpp -- OpenLara for Hira-V: the whole game (its engine is headers, game.h
 // and what it includes), the os* calls it asks of a platform, and hirav/plat.h's
 // ol_* for the frontend (Hira-V; not part of OpenLara).

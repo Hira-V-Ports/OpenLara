@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
 #ifndef HIRAV_OL_VMATH_H
 #define HIRAV_OL_VMATH_H
 // vmath.h -- a little maths in lanes for OpenLara's renderer (Hira-V; not part of
