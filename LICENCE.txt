@@ -1,0 +1,80 @@
+LICENCE.txt -- OpenLara, the Hira-V port of XProger's OpenLara
+
+The engine in this repository (openlara/) is under the BSD 2-Clause
+licence. Its full text follows: it is openlara/LICENSE, upstream's LICENSE
+(https://github.com/XProger/OpenLara), copied verbatim. Notes on the
+libraries bundled in openlara/libs/ (one of them LGPL), and on Hira-V's own
+files, come after it.
+
+==============================================================================
+BSD 2-Clause License
+
+Copyright (c) 2018, Timur "XProger" Gagiev
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+==============================================================================
+
+NOTES
+
+1. The libraries in openlara/libs/ (taken with upstream's tree, all three
+   compiled into OpenLara.app)
+
+   - libs/stb_vorbis/stb_vorbis.c (Sean Barrett): MIT or public domain
+     (the Unlicense), the choice of the user; text at the end of the file.
+   - libs/tinf/ (Joergen Ibsen, tiny inflate): a zlib-style permission
+     notice, in libs/tinf/tinflate.c.
+   - libs/minimp3/ (Fabrice Bellard, Martin J. Fiedler; derived from FFmpeg):
+     GNU Lesser General Public License, version 2.1 or (at your option) any
+     later version, as its header says. The LGPL-2.1 text is not in this
+     repository; the official text is at
+     https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+     OpenLara.app links minimp3 statically. The LGPL's conditions for a
+     program that does so (among them, letting the user relink the program
+     with a modified minimp3) then apply to the distributed app.
+
+   Each Hira-V change in openlara/ is under __HIRAV__ and listed in
+   README.hira-v.md ("Changes to upstream").
+
+2. Hira-V's own files
+
+   Hira-V added: openlara.cpp (the frontend), hirav/ (game.cpp, gapi_hv.h,
+   vmath.h, compat.cpp, sys.cpp, hv_sys.h, plat.h), OpenLara.app/ (the
+   bundle skeleton), icon.txt, and the documentation (README.md,
+   README.hira-v.md, docs/).
+
+Hira-V does not yet state a licence for its own code. As of 2026-12-01 the
+Hira-V repository has no LICENSE file and its README names none; its
+docs/MIDI.md says only that Hira-V's own code is "under its own licence".
+The licence of these files is therefore for the Hira-V project's owner to
+state here.
+
+   The BSD 2-Clause licence above covers OpenLara's files only; it does not
+   by itself set the licence of Hira-V's files. No GPL code is linked into
+   OpenLara.app; the LGPL minimp3 is (note 1). The renderer, sw3dr.lib, is a
+   separate Hira-V library loaded at run time and is not in this repository.
+
+3. The game's data
+
+   Tomb Raider's data (the CD's DATA/ folder, its audio and FMVs) is Core
+   Design's, is not covered by any licence here, and is never in this
+   repository.
