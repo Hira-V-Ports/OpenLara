@@ -2,14 +2,15 @@
 
 [OpenLara](https://github.com/XProger/OpenLara) (Timur Gagiev and contributors, BSD 2-Clause:
 [openlara/LICENSE](openlara/LICENSE)) is Tomb Raider (1996) on an engine of its own. This
-folder is its Hira-V port, `OpenLara.app`: built for the Blackhole alone for now
-(`X280_ONLY_DYN` in `software/Makefile`). How it was done and what it taught:
+folder is its Hira-V port, `OpenLara.app`: built where there is a vector unit -- the
+Blackhole, the Pioneer and the K3 (`VEC_ONLY_DYN`, `VEC_SW3D` in `software/Makefile`); not
+on the Tang. How it was done and what it taught:
 [software/ports/OpenLara/docs/OpenLara_Porting.md](docs/OpenLara_Porting.md).
 
-**Status (2026-10-26).** Tested working on the Blackhole (2026-10-26). Built and tested for
-the Blackhole alone (`X280_ONLY_DYN`); its renderer,
-`sw3dr.lib` (0.1.1), is built for both and tested working on both through 3D Demo. Every figure
-below is the Blackhole's.
+**Status.** Tested working on the Blackhole (2026-10-26) and on the K3 (2026-11-26:
+1280x960 at 60 a second where the scene allows, `eb0060f0`); built for the Pioneer's
+XTheadVector since `0cef35ba`. Its renderer, `sw3dr.lib` (0.2.0), is built for every machine
+and chooses its engine by vector length at run time. Every figure below is the Blackhole's.
 
 | | |
 |---|---|
@@ -40,10 +41,13 @@ the loader moves cannot have. `hirav/compat.cpp` is the C library it calls -- DX
 stdio's `FILE` made real (the game reads its levels, music and saved games with `fopen`; each
 `FILE` has a 16 KiB read buffer of its own), plus `qsort` and `rand`. `<math.h>` is umath's.
 
-All of it is built for the vector unit (`-march=rv64imafdcv_zvl512b_...`, `OpenLara_REQ_EXT
-:= v`): the compiler vectorizes where it can (the game, the codecs, the frontend), and the
+All of it is built for the vector unit (the machine's `VEC_ARCH`: `zvl512b` on the Blackhole,
+`xtheadvector` on the Pioneer; `OpenLara_REQ_EXT := $(VEC_EXT)`): the compiler vectorizes where it can (the game, the codecs, the frontend), and the
 hot paths are ours, by hand (below). A thread's vector state is its own from its first vector
-instruction (`system/core/context.S`).
+instruction (`system/core/context.S`). On the K3 the game is built for `zvl256b` (its vector
+code is VLEN-agnostic), while the frontend and `hirav/compat.cpp`/`sys.cpp` stay scalar: the
+frontend pins the process by `accel.rvv.vlen` in a first-priority constructor (`OL_PIN_FIRST`)
+before any vector instruction runs, and sw3dr.lib's engine is then that VLEN's.
 
 `core.h` gets a platform of its own (`__HIRAV__` -> `_OS_HIRAV`, `_GAPI_SW`, no pthreads):
 the fixed-function path (FFP: 8-bit texture tiles, render states, a model matrix and four
@@ -148,9 +152,10 @@ console has the frame's costs every 5 s. Earlier figures are under History.
 ## The sound
 
 The game's mixer (`Sound::fill`, 44.1 kHz stereo, its own lock) is run by an audio thread
-every 4 ms for what keeps the ring three display frames ahead, and stretched to the
+every 4 ms for what keeps the ring (a planar stream, `u::audio::Stream`: each channel stored to
+its plane) three display frames ahead, and stretched to the
 machine's 48 kHz by the vector unit (32 frames at a time, the two around each gathered as
-words). A music track is decoded from its file as it plays (`sound.h`, HIRAV), not read
+words; a scalar loop on the K3, whose frontend is scalar). A music track is decoded from its file as it plays (`sound.h`, HIRAV), not read
 whole at the cue (the game stopped for it). The sound costs ~2.5% of a hart, ~4% while
 music plays (half of that Vorbis). The game's mutexes are recursive, as pthreads' are on its
 other platforms; `usys::Mutex` is not, so the frontend adds an owner and a count

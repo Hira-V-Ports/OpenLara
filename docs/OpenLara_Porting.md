@@ -10,9 +10,11 @@ Tang work (`d7fa4458`, `c78b447f`, `fe24e2ef`), the 64-bit fills (`06f95cfa`) an
 folders (`0204fd29`).
 
 **Status (2026-10-26).** Tested working on the Blackhole (user-tested 2026-10-26,
-`hw_platform/blackhole/docs/Porting.md`'s log). The app is built and tested for the Blackhole
-alone (`X280_ONLY_DYN := openlara`); a Tang `OpenLara.app` is open work (section 11). sw3dr.lib is built for both
-machines and runs on both: 3D Demo (`3Ddemo.app`) draws through it on the Tang and the Blackhole,
+`hw_platform/blackhole/docs/Porting.md`'s log), and on the K3 (2026-11-26, `eb0060f0`). The
+app is built where there is a vector unit -- the Blackhole, the Pioneer (`0cef35ba`) and the K3
+(`VEC_ONLY_DYN := openlara`, `VEC_SW3D`); a Tang `OpenLara.app` is open work (section 11).
+sw3dr.lib is built for every machine and chooses its engine by vector length at run time
+(`5a01f599`); it ran on the first two machines from the start: 3D Demo (`3Ddemo.app`) draws through it on the Tang and the Blackhole,
 tested working on both (2026-10-26). Every OpenLara figure here is the Blackhole's; the Tang
 figures are 3D Demo's (as `sw3ddemo`). There is no emulator test of the game; the library's
 scalar path has one (`emu/tests/t_sw3dr.cpp`, section 8).
@@ -274,10 +276,11 @@ was closed by those figures, and 3D Demo and OpenLara are tested working there (
 
 ## 11. Open work
 
-- **OpenLara on the Tang.** Not built (`X280_ONLY_DYN`). The vertex stage has a scalar loop
-  (`vertexOne`) and sw3dr.lib runs there, but the frontend includes `<riscv_vector.h>` and its
-  44.1 -> 48 kHz resampler is vector code with no scalar path, the heap asked for is 64-192 MB (`info.cfg`), and one
-  hart would draw. Not measured.
+- **OpenLara on the Tang.** Not built (`VEC_ONLY_DYN`: the Blackhole, the Pioneer and the K3
+  only). The vertex stage has a scalar loop (`vertexOne`), sw3dr.lib runs there, and the
+  frontend's resampler has had a scalar path since the K3 build; but the vertex stage's water
+  effects and `anim_fade` are vector code alone, the heap asked for is 64-192 MB (`info.cfg`),
+  and one hart would draw. Not measured.
 - **Four buffers and the pace** (`apps/common/pacer.hpp`, 2026-10-27, as DXX-Rebirth's): each
   present `WM_PRESENT_LATEST`; the next picture begun as late as it can be and be ready for the
   window manager's next take (`WM_EV_FRAME`'s `b`). Not built or measured on the Blackhole yet.
