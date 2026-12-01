@@ -2,7 +2,7 @@
 #define H_GAPI_HV
 // gapi_hv.h -- OpenLara's graphics for Hira-V: the game's GAPI, in place of
 // gapi/sw.h (core.h includes this for _OS_HIRAV), over sw3dr.lib, Hira-V's software
-// 3D renderer (lib/sw3dr.hpp, docs/sw3dr.md; Hira-V, not part of OpenLara).
+// 3D renderer (lib/sw3dr/sw3dr.hpp, docs/sw3dr.md; Hira-V, not part of OpenLara).
 //
 // The game draws as it would on any fixed-function GPU (FFP: the PSP's and the old
 // software renderer's path) -- 8-bit texture tiles, render states, a model matrix
@@ -23,7 +23,7 @@
 // path's light and fog, and without the shading table's 32 steps.
 #include <stddef.h>
 #include "core.h"
-#include "lib/sw3dr.hpp"
+#include "sw3dr/sw3dr.hpp"
 #include "plat.h"
 #include "vmath.h"
 

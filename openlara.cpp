@@ -65,7 +65,7 @@
 #include "ui/fit.hpp"
 #include "ui/state.hpp"                 // the Picture window's place, kept in state.cfg
 #include "plat.h"
-#include "lib/ui.hpp"                   // the Picture window (F12): ui.lib, linked at load
+#include "ui/ui.hpp"                    // the Picture window (F12): ui.lib, linked at load
 #include "upadmap.hpp"                  // the game controls (lib/libu)
 #if defined(OL_PIN_FIRST)
 #include "rvvsel.hpp"                   // the K3: the process pinned to one VLEN first (umain)

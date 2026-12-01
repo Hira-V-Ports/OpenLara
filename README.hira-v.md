@@ -72,7 +72,7 @@ Upstream's software renderer (`gapi/sw.h`, kept unused) draws 8-bit tiles affine
 depth, drops any face that crosses the near plane and skips everything drawn from an RGBA
 texture (the title's picture, the videos). `hirav/gapi_hv.h` is the game's graphics
 interface as a GPU would implement it, over **`sw3dr.lib`**, Hira-V's software 3D renderer
-(`software/lib/sw3dr.hpp`, [docs/sw3dr.md](../../../docs/sw3dr.md)) -- which began here and
+(`software/lib/sw3dr/sw3dr.hpp`, [docs/sw3dr.md](../../../docs/sw3dr.md)) -- which began here and
 was made a library any program can load. The library has the frame (recording, preparing,
 binning, the bands), the textures and every pixel; OpenLara keeps what is the game's: each
 draw's state translated, its **vertex stage** (`vertexBlock()`: the game's light, below, in
