@@ -446,7 +446,7 @@ void events(bool block)
     usys::WmEvent ev[16];
     for (u32 flags = block ? usys::WM_WAIT_BLOCK : 0u;; flags = 0)
     {
-        const i32 n = wm_wait(ev, 16, flags);
+        const i32 n = g_pic.wait(ev, 16, flags);   // (less the toolkit's: picture.hpp)
         if (n <= 0) return;
         for (i32 i = 0; i < n; ++i) game_event(ev[i]);
         if (n < 16) return;
@@ -478,7 +478,7 @@ bool open_window()
     if (!g_pic.open(req, g_gw, g_gh, *g_state, *g_args, "openlara")) return false;
     g_win = g_pic.win;
     if (!make_canvas()) return false;
-    wm_title(g_win, ustr("OpenLara"));
+    g_pic.title("OpenLara");                    // shaped in the theme's UI font (ui.lib)
     layout();
     wm_present(g_win);                                              // the window shown
     return true;
