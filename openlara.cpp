@@ -230,46 +230,33 @@ void apply_filter()
     wm_filter(g_win, none ? nullptr : &f);
 }
 
-// A slider: its track, the part up to its value, its knob; dragged or clicked anywhere on it
-struct SliderBar : ui::Canvas {
-    i32 idx;
-    ui::Label *value;
-    explicit SliderBar(i32 i, ui::Label *v) : idx(i), value(v) {}
-    void draw() override { redraw(); }
-    void redraw()
-    {
-        if (!ready()) return;
-        const Setting &st = g_set[idx];
-        const i32 w = width(), h = height(), k = (st.val - st.lo) * (w - 8) / (st.hi - st.lo);
-        fill(0, 0, w, h, ui::Theme::kPane);
-        fill(0, h / 2 - 2, w, 4, ui::Theme::kTrack);
-        fill(0, h / 2 - 2, k + 4, 4, ui::Theme::kAccent);
-        fill(k, 1, 8, h - 2, ui::Theme::kText);
-        char t[16];
-        snprintf(t, sizeof t, "%d", int(st.val));
-        value->set_text(ustr(t));
-    }
-    bool on_mouse(const ui::Mouse &m) override
-    {
-        if (m.kind == ui::MouseKind::Up) { picture_save(); return true; }     // let go: kept
-        if (m.kind == ui::MouseKind::Leave || !(m.buttons & 1u)) return m.kind == ui::MouseKind::Down;
-        Setting &st = g_set[idx];
-        const i32 v = clampi(st.lo + rnd(float(m.x - 4) * float(st.hi - st.lo) / float(width() - 8)), st.lo, st.hi);
-        if (v != st.val) { st.val = v; redraw(); apply_filter(); }
-        return true;
-    }
-};
+// The sliders: ui::Slider (drag, click, keys, the wheel); its value shown in the label beside it
+void show_value(ui::Label *value, i32 v)
+{
+    char t[16];
+    snprintf(t, sizeof t, "%d", int(v));
+    value->set_text(ustr(t));
+}
 
-struct Picture final : ui::Window::EventHook, ui::Button::Listener {
+struct Picture final : ui::Window::EventHook, ui::Button::Listener, ui::Slider::Listener {
     ui::Window win;
     ui::Panel *root = nullptr;
-    SliderBar *bars[kSettings] = {};
+    ui::Slider *bars[kSettings] = {};
+    ui::Label *vals[kSettings] = {};
     void window_event(const usys::WmEvent &e) override { game_event(e); }     // the game window's
     void pressed(ui::Button *) override                                      // Reset
     {
-        for (i32 i = 0; i < kSettings; ++i) { g_set[i].val = g_set[i].def; bars[i]->redraw(); }
+        for (i32 i = 0; i < kSettings; ++i) { g_set[i].val = g_set[i].def; bars[i]->set_value(g_set[i].val); show_value(vals[i], g_set[i].val); }
         apply_filter();
         picture_save();
+    }
+    void slid(ui::Slider *s, i32 v, bool done) override                     // dragged: applied; let go: kept
+    {
+        for (i32 i = 0; i < kSettings; ++i) {
+            if (bars[i] != s) continue;
+            if (v != g_set[i].val) { g_set[i].val = v; show_value(vals[i], v); apply_filter(); }
+        }
+        if (done) picture_save();
     }
     bool open()
     {
@@ -287,7 +274,10 @@ struct Picture final : ui::Window::EventHook, ui::Button::Listener {
             ui::Label *val = new ui::Label();
             val->set_right(true);
             val->set_frame(ui::Rect{W - 52, y, 42, 20});
-            bars[i] = new SliderBar(i, val);
+            vals[i] = val;
+            bars[i] = new ui::Slider(this, g_set[i].lo, g_set[i].hi);
+            bars[i]->set_value(g_set[i].val);
+            show_value(val, g_set[i].val);
             bars[i]->set_frame(ui::Rect{104, y + 1, W - 166, 18});
             root->add(name);  root->add(bars[i]);  root->add(val);
         }
