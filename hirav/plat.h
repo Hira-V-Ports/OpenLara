@@ -57,7 +57,7 @@ enum {
 // The game's controls (the system's: lib/libu/upadmap.hpp, docs/Gamepads.md "Game controls"):
 // for each of two players, OpenLara's 14 actions (core.h's ControlKey, in its order) bound to a
 // game controller's control and/or a key, and 4 axes (the analog sticks the game knows) bound to
-// a controller's whole axes -- in /sd/config/OpenLara/controls.cfg (its defaults
+// a controller's whole axes -- in the game's home, controls.cfg (its defaults
 // controls.base.cfg), edited in the system's dialog (Controls, in the inventory). The game's
 // Input::update reads them once a tick (openlara/input.h, __HIRAV__).
 enum {

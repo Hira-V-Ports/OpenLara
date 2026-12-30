@@ -72,8 +72,8 @@ Tomb Raider's data, which is Core Design's and not free to give away: the CD's `
 (`TITLE.PHD`, `GYM.PHD`, `LEVEL1.PHD` ..., the cutscenes, the `.PCX` pictures), the CD's audio
 tracks 2 to 10 as Ogg Vorbis in `audio/1/002.ogg` ... `010.ogg`, and the FMVs in `FMV/`. None are in
 this repository (`.gitignore` keeps them out). They are looked for under the settings' `data` folders:
-`/net/data/assets/TR1_GOLD/`, then `/sd/data/assets/TR1_GOLD/`. The game keeps its settings and
-saved games in `/sd/config/OpenLara/`.
+`/net/data/assets/TR1_GOLD/`, then `/local/disks/sys/data/assets/TR1_GOLD/`. The game keeps its settings and
+saved games in `/local/disks/sys/config/OpenLara/`.
 
 ROMs, disk images and game data are never committed to this repository.
 
@@ -94,7 +94,7 @@ OpenLara LEVEL1.PHD          straight into a level (DATA/LEVEL1.PHD: the path un
 
 ### Settings
 
-`/sd/config/OpenLara/app.cfg` over `app.base.cfg`: `data` (folders `DATA/` is looked for in),
+`/local/disks/sys/config/OpenLara/app.cfg` over `app.base.cfg`: `data` (folders `DATA/` is looked for in),
 `size` (the picture the game draws), `filter`, `mipmap`, the lighting and picture adjustments,
 `threads`, `vector`. The game keeps its own settings and saved games beside them.
 
@@ -102,7 +102,7 @@ OpenLara LEVEL1.PHD          straight into a level (DATA/LEVEL1.PHD: the path un
 
 For each of two players, OpenLara's 14 actions and 4 stick axes are the system's game controls
 (Hira-V's docs/Gamepads.md, "OpenLara"), each bound to a key and/or a game controller's control, in
-`/sd/config/OpenLara/controls.cfg` over `controls.base.cfg`. Choosing **Controls** in the inventory
+`/local/disks/sys/config/OpenLara/controls.cfg` over `controls.base.cfg`. Choosing **Controls** in the inventory
 opens the Controls dialog beside the game's page (which keeps Retarget and Multi-aim).
 
 | Action | Player 1's default key |

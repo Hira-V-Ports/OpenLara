@@ -28,19 +28,21 @@
 // THE DATA is Core Design's, not free to give away: Tomb Raider's DATA folder
 // (LEVEL1.PHD and the rest, from the CD) and, for the music, its CD audio as
 // audio/1/002.ogg ... (the CD's tracks 2 to 10, Ogg Vorbis), in a `data`
-// folder of the settings. The game writes its settings and saved games beside
-// this app's settings (/sd/config/OpenLara/).
+// folder of the settings. The game writes its settings and saved games in its
+// home: this app's config folder, as SYS_DIR names it (CONFIG + APP:
+// /local/disks/sys/config/OpenLara/, or /net/config/OpenLara/ with no system volume).
 //
 // THE CONTROLS are the system's (lib/libu/upadmap.hpp; docs/Gamepads.md "Game controls"): for each
 // of two players, the game's 14 actions -- each bound to a game controller's control and/or a key --
-// and four axes (the analog sticks it knows: move, look), in /sd/config/OpenLara/controls.cfg (until
+// and four axes (the analog sticks it knows: move, look), in controls.cfg in its home (until
 // the dialog makes it, controls.base.cfg: OpenLara's default keys). Choosing Controls in the
 // inventory opens the system's dialog beside its page (whose key rows are gone; its Retarget and
 // Multi-aim stay). The game reads them once a tick (hirav/plat.h, plat_controls_*).
 //
-// THE SETTINGS, /sd/config/OpenLara/app.cfg over app.base.cfg (ucfg):
+// THE SETTINGS, /local/disks/sys/config/OpenLara/app.cfg over app.base.cfg (ucfg):
 //
-//   data = /net/data/assets/TR1_GOLD/   where DATA/ is; one line a folder, in order
+//   data = /net/data/assets/TR1_GOLD/   where DATA/ is; one line a folder, in order;
+//                                 unset: assets/TR1_GOLD/ in each data folder (SYS_DIR)
 //   size = 960x540                the picture the game draws, at first (--res and the
 //                                 last one, state.cfg's res, win over it)
 //   filter = on                   textures filtered (bilinear), as the GL path's
@@ -829,12 +831,16 @@ bool find_data(char *dir)
             found = true;
         }
     };
-    if (g_config.each("data", [&](const char *d, u32) { look(d); }) == 0)
-    {
-        look("/net/data/assets/TR1_GOLD/");
-        look("/sd/data/assets/TR1_GOLD/");
-    }
+    ucfg::each_folder(g_config, "data", usys::DIR_DATA, "assets/TR1_GOLD/", look);
     return found;
+}
+
+// The game's home, where it keeps its settings, saved games and its controls: this app's config
+// folder (SYS_DIR's CONFIG + APP), made if it is not there -- /local/disks/sys/config/OpenLara/,
+// or /net/config/OpenLara/ with no system volume. False if there is nowhere to write.
+bool find_home(char *dir)
+{
+    return u::dir(usys::DIR_CONFIG, usys::DIR_APP | usys::DIR_WRITE | u::DIR_CREATE, dir, kPath) > 0;
 }
 
 // "320x240" -> w, h (each cut to 160..1280 and a multiple of 8 wide)
@@ -1051,12 +1057,18 @@ int umain(const Args &args)
         else { Line().s("openlara: what is ").s(word).s("? (LEVEL, --frames N, --seconds N, --size=..., --res=WxH)").out(); return 2; }
     }
 
-    if (!find_data(data))
+    static char save[kPath];
+    if (!find_home(save))
     {
-        say("no DATA/TITLE.PHD in the settings' data folders (/sd/data/assets/TR1_GOLD/ by default)");
+        say("nowhere to keep the game's settings and saved games (no system volume and no /net)");
         return 1;
     }
-    const char *save = exists("/sd/config/OpenLara") ? "/sd/config/OpenLara/" : "/net/config/OpenLara/";
+    Line().s("openlara: settings and saved games in ").s(save).out();
+    if (!find_data(data))
+    {
+        say("no DATA/TITLE.PHD in the settings' data folders (assets/TR1_GOLD/ in each data folder by default)");
+        return 1;
+    }
     char size[16] = "960x540";
     g_config.get("size", size, sizeof size);
     parse_size(size, g_gw, g_gh);
@@ -1070,8 +1082,7 @@ int umain(const Args &args)
         g_controls->begin(controls, kControls, OL_CTL_COUNT, 2);
         if (!g_controls->load()) Line().s("openlara: controls: neither ").s(controls).s(" nor its .base.cfg -- no keys").out();
     }
-    Line().s("openlara: data ").s(data).s(", settings and saved games in ").s(save)
-          .s(", ").d(g_gw).s(" x ").d(g_gh).out();
+    Line().s("openlara: data ").s(data).s(", ").d(g_gw).s(" x ").d(g_gh).out();
 
     if (!open_window()) return 1;
 

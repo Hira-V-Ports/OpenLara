@@ -9,7 +9,7 @@
 *.sym
 *.dyn.o
 # Tomb Raider's game data (Core Design's): copyrighted, never committed. The
-# app reads it from /net/data/assets/TR1_GOLD/ or /sd/data/assets/TR1_GOLD/;
+# app reads it from /net/data/assets/TR1_GOLD/ or /local/disks/sys/data/assets/TR1_GOLD/;
 # these keep a copy put here for testing out of git.
 /TR1_GOLD/
 /DATA/

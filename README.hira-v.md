@@ -25,12 +25,13 @@ Core Design's, not free to give away, and never in this repository: Tomb Raider'
 folder (`TITLE.PHD`, `GYM.PHD`, `LEVEL1.PHD` ... `LEVEL10C.PHD`, the cutscenes, the `.PCX`
 pictures) from the CD and, for the music, the CD's audio tracks 2 to 10 as Ogg Vorbis in
 `audio/1/002.ogg` ... `010.ogg`, both under a `data` folder of the settings,
-`/net/data/assets/TR1_GOLD/` then `/sd/data/assets/TR1_GOLD/` by default (`software/disk/data/assets` is a link to the
+`/net/data/assets/TR1_GOLD/` then `/local/disks/sys/data/assets/TR1_GOLD/` by default (`software/disk/data/assets` is a link to the
 assets kept outside the repository; `make disk` stages through it). The CD's FMVs
 (`FMV/*.RPL`, the intro and the cutscenes) go beside them in `FMV/`.
 
-The game keeps its settings and saved games beside the app's own,
-in `/sd/config/OpenLara/`.
+The game keeps its settings and saved games beside the app's own, in its home: the app's
+config folder as `SYS_DIR` names it (CONFIG + APP, made if it is not there),
+`/local/disks/sys/config/OpenLara/`, or `/net/config/OpenLara/` with no system volume.
 
 ## How it is built
 
@@ -205,14 +206,14 @@ Every one is marked `HIRAV:` in the source.
 
 ## Running it
 
-From the Launcher, or `hirav-remote launch /sd/apps/OpenLara.app [LEVEL]` (LEVEL: a path
+From the Launcher, or `hirav-remote launch /local/disks/sys/apps/OpenLara.app [LEVEL]` (LEVEL: a path
 under the data folder, `DATA/LEVEL2.PHD`). Test options: `--frames N`, `--seconds N` (a
 report and out), `--res=WxH` (the size the game draws, over `size`; the last one is kept in
 `state.cfg`'s `res`), `--size=WxH|I:O|auto` (the window's scale to open at). The window
 (`software/apps/common/picture.hpp`) shows the game's picture at a scale: Ctrl+F11 / Ctrl+F12 step
 it (RENDER's magnify -- a big window for little drawing -- or minify, smoothed); a drag keeps the
 scale and has the game draw at the window's size over it (160x120 to 1280x960). Settings
-(`/sd/config/OpenLara/app.cfg`): `data`, `size` (960x540, which holds 60 frames a second with room
+(`/local/disks/sys/config/OpenLara/app.cfg`): `data`, `size` (960x540, which holds 60 frames a second with room
 to spare; any shape: 928x696 is the largest 4:3 a 1280 x 720 screen fits), `filter`, `mipmap`, `lighting.gamma`,
 `caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, `picture.*`, and for measuring `threads`,
 `vector`, `bench`, `water_test` (every room and the view as if under water),
@@ -224,7 +225,7 @@ clipped, and the time recording, preparing and drawing.
 
 The controls are the system's game controls (docs/Gamepads.md, "OpenLara"): for each of two
 players, the game's 14 actions bound to keys and/or a game controller's controls, and four axes
-(its analog sticks: move and look), in `/sd/config/OpenLara/controls.cfg` over
+(its analog sticks: move and look), in `/local/disks/sys/config/OpenLara/controls.cfg` over
 `controls.base.cfg` (the game's own keys: arrows, Ctrl action, Alt jump, Shift walk, Space draw
 weapons, Esc the inventory). Choosing Controls in the inventory opens the system's dialog beside
 the game's page, whose key rows are gone (Retarget and Multi-aim stay). The game's

@@ -180,12 +180,15 @@ whole final mix is low-passed, Lara under water counting as well as the camera
 Core Design's data, never in the repository: the CD's `DATA/` folder (`TITLE.PHD`, the levels,
 the cutscenes, the `.PCX` pictures), the music as `audio/1/002.ogg` ... `010.ogg` (tracks 2-10,
 Ogg Vorbis), the FMVs in `FMV/`. The settings' `data` lines are looked in in order:
-`/net/data/assets/TR1_GOLD/` then `/sd/data/assets/TR1_GOLD/` (`app.base.cfg`; the frontend's
-built-in fallback the same since `0204fd29`). `software/disk/data/assets` is a link to assets
+`/net/data/assets/TR1_GOLD/` then `/local/disks/sys/data/assets/TR1_GOLD/` with none set: `assets/TR1_GOLD/`
+in each of `SYS_DIR`'s data folders (Hira-V's docs/Directories.md §9, ABI 0.29; by hand since `0204fd29`
+before that, and in `app.base.cfg`, which no longer says it). `software/disk/data/assets` is a link to assets
 kept outside the repository; `make disk` stages through it. The game's own settings and saved
-games go in `/sd/config/OpenLara/`, beside the app's.
+games go in its home, `/local/disks/sys/config/OpenLara/`, beside the app's: `SYS_DIR`'s CONFIG + APP,
+made if it is not there (under `/net/config/` with no system volume; before ABI 0.29 the card's
+folder only if it existed, else `/net`'s).
 
-`/sd/config/OpenLara/app.cfg` over `app.base.cfg`: `data`, `size` (960x540; 928x696 the largest
+`/local/disks/sys/config/OpenLara/app.cfg` over `app.base.cfg`: `data`, `size` (960x540; 928x696 the largest
 4:3 a 1280 x 720 screen fits), `scale`, `filter`, `mipmap`, `lighting.gamma` (50),
 `caustics_vertex`, `caustics_pixel`, `wobble`, `ripple`, `anim_fade`, `picture.*` (the F12
 Picture window's starting values: a window filter done by the GPU, `769d3abb`), and for measuring
